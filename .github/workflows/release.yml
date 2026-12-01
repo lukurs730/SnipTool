@@ -1,0 +1,105 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag（例如 v1.9.3）"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装 32 位 Python 3.15
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+          architecture: "x86"
+          cache: "pip"
+
+      - name: 断言解释器是 32 位
+        shell: pwsh
+        run: |
+          python -c "import struct, sys; assert struct.calcsize('P') == 4, 'not 32-bit'; print(sys.version)"
+          python -c "import platform; print(platform.architecture())"
+
+      - name: 安装依赖
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+
+      - name: 解析版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $m = Select-String -Path version_info.txt -Pattern 'filevers=\((\d+), (\d+), (\d+), (\d+)\)'
+          if (-not $m) { throw "version_info.txt 里找不到 filevers" }
+          $g = $m.Matches[0].Groups
+          $ver = "$($g[1].Value).$($g[2].Value).$($g[3].Value)"
+          "VERSION=$ver" >> $env:GITHUB_ENV
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "version = $ver"
+
+      - name: 校验 tag 与版本文件一致
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python tools/check_version.py ${{ github.ref_name }}
+
+      - name: 离线测试
+        run: |
+          python snip.pyw --test-long
+          python tests/offline/verify_settings.py
+          python tests/offline/verify_long_toggle.py
+          python tests/offline/verify_diag.py
+
+      - name: 打包
+        run: pyinstaller --clean --noconfirm --distpath dist --workpath .pyi-build build/SnipTool.spec
+
+      - name: 校验 PE 头是 i386
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("dist/SnipTool.exe")
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($machine -ne 0x014C) {
+            throw ("期望 i386 (0x014c)，实际 0x{0:x}——多半是 setup-python 装成了 64 位" -f $machine)
+          }
+          Write-Host "PE machine = 0x014c (i386)"
+
+      - name: 改名并生成校验和
+        shell: pwsh
+        run: |
+          $name = "SnipTool-$env:VERSION-win32.exe"
+          Move-Item "dist/SnipTool.exe" "dist/$name"
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Out-File -Encoding ascii -NoNewline "dist/$name.sha256"
+          Get-Content "dist/$name.sha256"
+          (Get-Item "dist/$name").Length
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnipTool-${{ steps.ver.outputs.version }}-win32
+          path: |
+            dist/*.exe
+            dist/*.sha256
+
+      - name: 创建 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $exe = "dist/SnipTool-$env:VERSION-win32.exe"
+          $sum = "$exe.sha256"
+          gh release create $env:GITHUB_REF_NAME $exe $sum `
+            --title "SnipTool $env:VERSION" `
+            --generate-notes
