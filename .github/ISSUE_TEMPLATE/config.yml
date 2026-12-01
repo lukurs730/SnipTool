@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 使用与排错文档
+    url: https://github.com/lukurs730/SnipTool/blob/main/docs/TROUBLESHOOTING.md
+    about: 热键冲突、杀软拦截、黑屏、多屏缩放、长截图异常，先看这里
+  - name: 长截图为什么有时不准
+    url: https://github.com/lukurs730/SnipTool/blob/main/docs/LONG_CAPTURE.md
+    about: 原理与已知失效场景，看完再判断是不是 bug

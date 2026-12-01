@@ -1,0 +1,5252 @@
+# -*- coding: utf-8 -*-
+"""
+截图工具 / Screenshot Tool
+纯 Win32 API 实现的轻量截图工具，无 tkinter 依赖。
+
+默认热键 Ctrl+Alt+A：框选 -> 复制到剪贴板 + 存 PNG
+托盘右键可打开「设置」修改保存目录与快捷键。
+"""
+
+import ctypes
+import faulthandler
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import sys
+import threading
+import time
+import traceback
+import zipfile
+from ctypes import wintypes
+
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageGrab, ImageStat
+
+try:                       # Pillow 10 之后 BOX 搬进了 Resampling
+    _BOX = Image.Resampling.BOX
+except AttributeError:     # pragma: no cover
+    _BOX = Image.BOX
+
+APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+FROZEN = bool(getattr(sys, "frozen", False))
+
+DEFAULT_SAVE_DIR = os.path.join(os.path.expanduser("~"), "Pictures", "Screenshots")
+DEFAULT_HOTKEY_MODS = 0x0002 | 0x0001
+DEFAULT_HOTKEY_VK = 0x41
+
+
+def _pick_data_dir():
+    """优先写在程序目录（绿色版），不可写时退回 LOCALAPPDATA。"""
+    cands = [APP_DIR]
+    local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    cands.append(os.path.join(local, "SnipTool"))
+    for cand in cands:
+        try:
+            os.makedirs(cand, exist_ok=True)
+            probe = os.path.join(cand, ".write_probe")
+            with open(probe, "w") as f:
+                f.write("1")
+            os.remove(probe)
+            return cand
+        except Exception:
+            continue
+    return os.path.expanduser("~")
+
+
+DATA_DIR = _pick_data_dir()
+LOG_PATH = os.path.join(DATA_DIR, "snip.log")
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+
+
+def _data_path(name):
+    """DATA_DIR 下的文件路径。运行时再算，测试里改 DATA_DIR 就跟着变。"""
+    return os.path.join(DATA_DIR, name)
+
+
+APP_VERSION = "1.9.3.0"
+LOG_MAX_BYTES = 2 * 1024 * 1024        # 单文件上限，超了轮转
+LOG_KEEP = 3                            # snip.log / .1 / .2
+LOG_CHECK_EVERY = 64                    # 每写这么多次才 stat 一次
+LOG_HARD_CAP = 20 * 1024 * 1024         # 轮转长期失败时直接停写
+LOG_DEAD_SECONDS = 600                  # 被占用后 10 分钟内不再试
+LOG_TAIL_BYTES = 512 * 1024             # 诊断包只带尾部这么多
+LOG_HEAD_LINES = 40                     # 头部启动上下文
+CRASH_KEEP = 5
+VERBOSE_MAX_SECONDS = 7 * 86400
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+ole32.OleInitialize.restype = ctypes.c_long
+ole32.OleInitialize.argtypes = [ctypes.c_void_p]
+ole32.OleUninitialize.restype = None
+ole32.OleUninitialize.argtypes = []
+try:
+    dwmapi = ctypes.WinDLL("dwmapi")
+except Exception:
+    dwmapi = None
+
+
+# ---------------------------------------------------------------- 多语言
+STRINGS = {
+    "zh": {
+        "app": "截图工具",
+        "tray_tip": "截图工具 · {hk} 截图",
+        "menu_snip": "截图\t{hk}",
+        "menu_settings": "设置…",
+        "menu_folder": "打开截图文件夹",
+        "menu_exit": "退出",
+        "toast_ready": "截图已就绪 · {hk}",
+        "toast_copied": "已复制 {size} · Ctrl+V 粘贴",
+        "toast_saved_only": "已保存 {size}（剪贴板写入失败）",
+        "toast_clip_fail": "复制失败（剪贴板被占用）",
+        "toast_file_only": "已保存 {size} · 图片\\截图",
+        "toast_running": "截图工具已在运行 · {hk}",
+        "toast_no_hotkey": "快捷键注册失败，可能被其他程序占用",
+        "dlg_title": "设置",
+        "dlg_save_dir": "截图保存位置",
+        "dlg_browse": "浏览…",
+        "dlg_hotkey": "截图快捷键",
+        "dlg_hint": "点击按钮后直接按下想要的组合键",
+        "dlg_waiting": "请按组合键…",
+        "dlg_ok": "确定",
+        "dlg_cancel": "取消",
+        "dlg_need_mod": "快捷键需包含 Ctrl / Alt / Shift / Win 至少一个",
+        "dlg_long": "启用长截图（实验性）",
+        "dlg_long_hint": "关掉后工具条只留「复制 / 保存」，空格和方向键也不再长截图",
+        "hint_long_off": "长截图已在设置里关闭",
+        "dlg_diag": "记录详细诊断（含窗口标题原文）",
+        "dlg_diag_hint": "开启后日志会记录窗口标题原文，只存本机、不上传。\n排查完请关闭。",
+        "dlg_diag_export": "导出诊断报告…",
+        "dlg_diag_working": "正在生成…",
+        "dlg_diag_confirm_title": "开启详细诊断？",
+        "dlg_diag_confirm": (
+            "开启后，日志会把窗口标题原文写进本机文件，例如：\n"
+            "  · 聊天对象名、群名\n"
+            "  · 文档名、网页标题\n"
+            "  · 完整的文件路径\n\n"
+            "这些内容只写入本机日志，程序不会上传任何数据。\n"
+            "是否公开、发给谁，完全由你决定。\n"
+            "排查结束后请关闭此开关，并删除已生成的日志和诊断包。\n\n"
+            "仍要开启吗？"),
+        "toast_diag_on": "详细诊断已开启 · 日志会记录窗口标题，排查完请关掉",
+        "toast_diag_off": "详细诊断已关闭",
+        "diag_ok": "诊断报告已生成 · {name}（桌面）",
+        "diag_fallback": "桌面不可写 · 已生成到 {dir}",
+        "diag_fail": "诊断报告生成失败",
+        "toast_prev_crash": "上次异常退出 · 设置里可导出诊断报告",
+        "toast_prev_kill": "上次没有正常退出",
+        "dlg_bad_dir": "保存位置无效或无法创建",
+        "dlg_busy": "该快捷键已被其他程序占用",
+        "hint_free": "把鼠标移到窗口上单击选中 · 按住拖动可自由框选",
+        "hint_window": "单击选中此窗口 · 拖动自由框选 · Esc 取消",
+        "hint_drag": "松开后可点按钮 · Esc 取消",
+        "hint_long_box": "回车 / 空格 开始长截图 · 拖动可改框 · Esc 取消",
+        "hint_long_box_i": "回车 / 空格 开始 · 框内不再自动找固定栏 · 拖动可改框 · Esc 取消",
+        "hint_long_box_edge": "框压到窗口边缘了：工具栏/状态栏会被逐段拼进长图 · 拖动往里收一点再回车",
+        "hint_sel": "点按钮完成 · 拖动可重选 · 回车=复制 · 空格=长截图↓ · Esc 取消",
+        "tb_copy": "复制",
+        "tb_save": "保存",
+        "tb_long_down": "长截图 ↓",
+        "tb_long_up": "长截图 ↑",
+        "toast_long_saved": "长图已保存 {size} · 已复制到剪贴板",
+        "toast_long_box_need": "这个框里没有可滚动的内容 · 拖一个框把滚动区域圈进来",
+        "long_tip": "已拼 {h} px（+{d}）· Enter 停止并保存 · Esc 放弃",
+        "long_pick": "待命 · 按 ↓ 向下 / ↑ 向上开始 · Enter 停止并保存 · Esc 取消",
+        "long_auto": "↓ 截图中 · 已拼 {h} px · 第 {n} 段 · Enter 停止并保存 · Esc 放弃",
+        "long_auto_up": "↑ 截图中 · 已拼 {h} px · 第 {n} 段 · Enter 停止并保存 · Esc 放弃",
+        "long_end": "已到底 · 共 {h} px · 正在保存",
+        "long_end_up": "已到顶 · 共 {h} px · 正在保存",
+        "long_stopped": "已停止 · 共 {h} px · 正在保存",
+        "long_noscroll": "这个控件没有响应滚动 · 只能保存当前这一屏",
+        "long_edge_up": "已经到顶了，上面没有更多内容 · 先保存当前这一屏",
+        "long_edge_down": "已经到底了，下面没有更多内容 · 先保存当前这一屏",
+        "long_flip_down": "已到顶 · 自动改为向下截取 · Esc 放弃",
+        "long_flip_up": "已到底 · 自动改为向上截取 · Esc 放弃",
+        "long_toocoarse": "它一次跳得太多，中间接不上 · 建议用它自己的长截图",
+        "long_dir_locked": "反方向会把已截的内容重复一遍 · Enter 停止并保存或 Esc 放弃",
+        "long_slow": "已拼 {h} px · 这一步跨太大，中间可能缺一段",
+        "toast_long_need": "先把鼠标移到要长截图的窗口上",
+        "toast_long_unsupported": "这个窗口不支持自动长截图（游戏或带反作弊的程序会被跳过）· 可以直接单击截整窗",
+        "toast_long_fail": "没有拼到内容",
+        "toast_long_cancel": "已取消长截图",
+        "toast_long_black": "抓不到这个窗口的画面（独占全屏）· 改成无边框窗口再试",
+        "toast_long_limit": " · 已达长度上限，自动结束",
+        "toast_long_gaps": " · {n} 段可能未拼上（一次滚太多）",
+        "toast_long_timeout": " · 超过 10 分钟，已自动结束",
+        "toast_long_single": " · 未拼接（只有一屏）",
+    },
+    "en": {
+        "app": "Screenshot Tool",
+        "tray_tip": "Screenshot Tool · {hk}",
+        "menu_snip": "Capture\t{hk}",
+        "menu_settings": "Settings…",
+        "menu_folder": "Open Screenshots Folder",
+        "menu_exit": "Exit",
+        "toast_ready": "Ready · {hk}",
+        "toast_copied": "Copied {size} · press Ctrl+V",
+        "toast_saved_only": "Saved {size} (clipboard failed)",
+        "toast_clip_fail": "Copy failed (clipboard busy)",
+        "toast_file_only": "Saved {size} · Pictures\\Screenshots",
+        "toast_running": "Screenshot Tool is already running · {hk}",
+        "toast_no_hotkey": "Hotkey unavailable, maybe taken by another app",
+        "dlg_title": "Settings",
+        "dlg_save_dir": "Save folder",
+        "dlg_browse": "Browse…",
+        "dlg_hotkey": "Capture hotkey",
+        "dlg_hint": "Click the button, then press your key combination",
+        "dlg_waiting": "Press keys…",
+        "dlg_ok": "OK",
+        "dlg_cancel": "Cancel",
+        "dlg_need_mod": "Hotkey needs at least one of Ctrl / Alt / Shift / Win",
+        "dlg_long": "Enable long screenshot (experimental)",
+        "dlg_long_hint": "When off, the toolbar keeps only Copy / Save",
+        "hint_long_off": "Long screenshot is off in Settings",
+        "dlg_diag": "Verbose diagnostics (window titles)",
+        "dlg_diag_hint": "Window titles will be logged as-is. Local only, never\nuploaded. Turn it off when you are done.",
+        "dlg_diag_export": "Export diagnostics…",
+        "dlg_diag_working": "Generating…",
+        "dlg_diag_confirm_title": "Enable verbose diagnostics?",
+        "dlg_diag_confirm": (
+            "Window titles will be written to the local log as-is, e.g.\n"
+            "  - chat / group names\n"
+            "  - document names and page titles\n"
+            "  - full file paths\n\n"
+            "This stays on this machine. Nothing is uploaded.\n"
+            "Whether to share it is entirely up to you.\n"
+            "Turn the switch off and delete the log when you are done.\n\n"
+            "Enable anyway?"),
+        "toast_diag_on": "Verbose diagnostics ON · window titles will be logged",
+        "toast_diag_off": "Verbose diagnostics OFF",
+        "diag_ok": "Diagnostics saved · {name} (Desktop)",
+        "diag_fallback": "Desktop not writable · saved to {dir}",
+        "diag_fail": "Failed to build diagnostics",
+        "toast_prev_crash": "Last run crashed · export diagnostics in Settings",
+        "toast_prev_kill": "Last run did not exit cleanly",
+        "dlg_bad_dir": "Invalid folder or cannot create it",
+        "dlg_busy": "This hotkey is already used by another app",
+        "hint_free": "Hover a window and click to select it · or drag to select freely",
+        "hint_window": "Click to select this window · drag to select freely · Esc",
+        "hint_drag": "Release, then pick an action · Esc to cancel",
+        "hint_long_box": "Enter / Space to start long capture · drag to adjust the box · Esc to cancel",
+        "hint_long_box_i": "Enter / Space to start · no chrome auto-detect inside the box · drag to adjust · Esc",
+        "hint_long_box_edge": "The box touches the window edge, so toolbars/status bars may repeat in the image · drag to inset it",
+        "hint_sel": "Click a button · drag to reselect · Enter = copy · Space = long ↓ · Esc",
+        "tb_copy": "Copy",
+        "tb_save": "Save",
+        "tb_long_down": "Long ↓",
+        "tb_long_up": "Long ↑",
+        "toast_long_saved": "Long image saved {size} · copied to clipboard",
+        "toast_long_box_need": "Nothing scrollable inside this box · drag a box over the scrolling area",
+        "long_tip": "{h} px (+{d}) · Enter stops & saves · Esc discard",
+        "long_pick": "Standby · ↓ down / ↑ up to start · Enter stops & saves · Esc cancel",
+        "long_auto": "↓ capturing · {h} px · part {n} · Enter stops & saves · Esc discard",
+        "long_auto_up": "↑ capturing · {h} px · part {n} · Enter stops & saves · Esc discard",
+        "long_end": "reached bottom · {h} px · saving",
+        "long_end_up": "reached top · {h} px · saving",
+        "long_stopped": "stopped · {h} px · saving",
+        "long_noscroll": "This control did not scroll · saving the current screen only",
+        "long_edge_up": "Already at the top, no more content above · saving the current screen",
+        "long_edge_down": "Already at the bottom, no more content below · saving the current screen",
+        "long_flip_down": "At the top · switching to downward capture · Esc to cancel",
+        "long_flip_up": "At the bottom · switching to upward capture · Esc to cancel",
+        "long_toocoarse": "It jumps too far per step to stitch · use its own long-capture instead",
+        "long_dir_locked": "Going the other way would duplicate content · Enter stops & saves, or Esc to discard",
+        "long_slow": "{h} px · one step jumped too far, a gap is possible",
+        "toast_long_need": "Hover the window you want to capture first",
+        "toast_long_unsupported": "Auto long capture is not available here (game / anti-cheat windows are skipped) · click to grab the window instead",
+        "toast_long_fail": "Nothing captured",
+        "toast_long_cancel": "Long capture cancelled",
+        "toast_long_black": "Cannot capture this window (exclusive fullscreen) · switch it to borderless",
+        "toast_long_limit": " · length limit reached",
+        "toast_long_gaps": " · {n} segment(s) possibly missed",
+        "toast_long_timeout": " · stopped after 10 minutes",
+        "toast_long_single": " · not stitched (single screen)",
+    },
+}
+
+
+def _detect_lang():
+    try:
+        if (kernel32.GetUserDefaultUILanguage() & 0x3FF) == 0x04:
+            return "zh"
+    except Exception:
+        pass
+    return "en"
+
+
+LANG = _detect_lang()
+
+
+def T(key, **kw):
+    table = STRINGS.get(LANG) or STRINGS["en"]
+    s = table.get(key) or STRINGS["en"].get(key, key)
+    return s.format(**kw) if kw else s
+
+
+# ---------------------------------------------------------------- 配置
+def load_config():
+    cfg = {
+        "save_dir": DEFAULT_SAVE_DIR,
+        "hotkey_mods": DEFAULT_HOTKEY_MODS,
+        "hotkey_vk": DEFAULT_HOTKEY_VK,
+        "long_enabled": True,
+        "diag_verbose": False,
+        "diag_verbose_ts": 0,
+        "diag_ack": 0,
+        "diag_seen_crash": "",
+        "log_redacted_v": 0,
+    }
+    try:
+        # utf-8-sig：容忍记事本/PowerShell 写入的 BOM
+        with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
+            raw = json.load(f)
+    except Exception:
+        return cfg
+    if isinstance(raw, dict):
+        d = raw.get("save_dir")
+        if isinstance(d, str) and d.strip():
+            cfg["save_dir"] = d.strip()
+        try:
+            cfg["hotkey_mods"] = int(raw.get("hotkey_mods", cfg["hotkey_mods"]))
+            cfg["hotkey_vk"] = int(raw.get("hotkey_vk", cfg["hotkey_vk"]))
+        except Exception:
+            pass
+        v = raw.get("long_enabled", True)
+        if isinstance(v, str):          # 手工改过配置写成 "false" 也认
+            v = v.strip().lower() not in ("", "0", "false", "no", "off")
+        cfg["long_enabled"] = bool(v)
+
+        # 诊断相关：老配置没有这些键，一律走默认值
+        v = raw.get("diag_verbose", False)
+        if isinstance(v, str):
+            v = v.strip().lower() not in ("", "0", "false", "no", "off")
+        cfg["diag_verbose"] = bool(v)
+        try:
+            cfg["diag_verbose_ts"] = int(raw.get("diag_verbose_ts") or 0)
+            cfg["diag_ack"] = int(raw.get("diag_ack") or 0)
+            cfg["log_redacted_v"] = int(raw.get("log_redacted_v") or 0)
+        except Exception:
+            pass
+        sc = raw.get("diag_seen_crash")
+        if isinstance(sc, str):
+            cfg["diag_seen_crash"] = sc.strip()
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        log("save_config error:\n" + traceback.format_exc())
+        return False
+
+
+def vk_label(vk):
+    if 0x41 <= vk <= 0x5A:
+        return chr(vk)
+    if 0x30 <= vk <= 0x39:
+        return chr(vk)
+    if 0x70 <= vk <= 0x87:
+        return "F%d" % (vk - 0x6F)
+    names = {
+        0x20: "Space", 0x0D: "Enter", 0x09: "Tab", 0x1B: "Esc",
+        0x25: "Left", 0x26: "Up", 0x27: "Right", 0x28: "Down",
+        0x24: "Home", 0x23: "End", 0x21: "PageUp", 0x22: "PageDown",
+        0x2D: "Insert", 0x2E: "Delete", 0xC0: "`", 0xBD: "-", 0xBB: "=",
+        0xDB: "[", 0xDD: "]", 0xDC: "\\", 0xBA: ";", 0xDE: "'",
+        0xBC: ",", 0xBE: ".", 0xBF: "/",
+    }
+    return names.get(vk, "VK%02X" % vk)
+
+
+def hotkey_label(mods, vk):
+    parts = []
+    if mods & MOD_CONTROL:
+        parts.append("Ctrl")
+    if mods & MOD_ALT:
+        parts.append("Alt")
+    if mods & MOD_SHIFT:
+        parts.append("Shift")
+    if mods & MOD_WIN:
+        parts.append("Win")
+    parts.append(vk_label(vk))
+    return "+".join(parts)
+
+
+# ---------------------------------------------------------------- 脱敏
+# 日志会长期躺在用户机器上，也很可能被用户直接贴进 issue。原则是：
+# 写入时就只留「能排查的结构信息」，不留内容；用户名任何时候都抹掉。
+# 详细模式（默认关）只放开窗口标题原文，不放开用户名。
+VERBOSE = False
+
+_TITLE_IDS = {}
+
+_LEAF_OK = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+# %r 打出来的标题：含单引号时 Python 会改用双引号，两种形态都要吃
+RE_TITLE = re.compile(r"""\btitle=("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')""")
+RE_TITLE_BARE = re.compile(r"\btitle=(?![#<])([^\s]+)")
+RE_WIN_USER = re.compile(
+    r"(?i)\b([A-Za-z]:\\(?:Users|Documents and Settings)\\)"
+    r"([^\\/\s'\"<>|:*?]+)")
+RE_WIN_USER_FWD = re.compile(
+    r"(?i)\b([A-Za-z]:/(?:Users|Documents and Settings)/)([^/\s'\"]+)")
+RE_POSIX_USER = re.compile(r"(?<![A-Za-z0-9_])(/Users/|/home/)([^/\s'\"]+)")
+# 中间段不含 [ ，这样已经脱敏成 C:\[3]\xxx 的结果不会被二次折叠（保证幂等）
+RE_ABS_WIN = re.compile(
+    r"(?i)\b([A-Za-z]:)\\((?:[^\\\s'\"|*?\r\n\[]+\\)+)([^\\\s'\"|*?\r\n]+)")
+RE_UNC = re.compile(r"\\\\\?\\|\\\\[^\\\s'\"]+\\[^\\\s'\"]+\\")
+
+
+def _safe_title(t):
+    """窗口标题只留结构：`#3 len=18 f=long`。
+
+    同一进程内同标题拿同一个编号，能看出「hover 一直命中同一个窗口」；
+    编号离开本机就失去意义，所以日志被转发也反查不出标题内容。
+    """
+    if t is None:
+        return "none"
+    s = str(t)
+    if VERBOSE:
+        return repr(s)[:200]
+    n = len(s)
+    key = s.strip()
+    tid = _TITLE_IDS.get(key)
+    if tid is None:
+        tid = len(_TITLE_IDS) + 1
+        _TITLE_IDS[key] = tid
+    flags = []
+    if n == 0:
+        flags.append("empty")
+    if n > 80:
+        flags.append("long")
+    if "\n" in s or "\r" in s:
+        flags.append("multiline")
+    if "\t" in s:
+        flags.append("tab")
+    if any(ord(c) < 32 and c not in "\r\n\t" for c in s):
+        flags.append("ctrl")
+    out = "#%d len=%d" % (tid, n)
+    if flags:
+        out += " f=" + ",".join(flags)
+    return out
+
+
+def _safe_path(p, probe=False):
+    """路径脱敏：盘符 + 隐藏段数 + 末段名（末段是 ASCII 且短才保留）。
+
+    C:\\Users\\x\\Pictures\\Screenshots -> C:\\[3]\\Screenshots
+    盘符/层级/文件名都在，用户名和中间目录全部折叠。
+    """
+    if p is None:
+        return "none"
+    s = str(p).strip()
+    if not s:
+        return "none"
+    if s.startswith("\\\\?\\"):
+        s = s[4:]
+    extra = ""
+    if probe:
+        try:
+            if os.path.isdir(s):
+                extra = " w=rw" if os.access(s, os.W_OK) else " w=ro"
+            else:
+                extra = " w=missing"
+        except OSError:
+            extra = " w=?"
+    drive, rest = os.path.splitdrive(s)
+    segs = [x for x in rest.replace("/", "\\").split("\\") if x]
+    unc = drive.startswith("\\\\")
+    root = "UNC" if unc else (drive or "rel")
+    leaf = segs[-1] if segs else ""
+    hidden = max(0, len(segs) - 1) + (2 if unc else 0)
+    leaf_out = leaf if _LEAF_OK.match(leaf) else ("<leaf:%d>" % len(leaf))
+    out = root
+    if hidden:
+        out += "\\[%d]" % hidden
+    if leaf_out:
+        out += "\\" + leaf_out
+    return out + extra
+
+
+def _strip_own_username(text):
+    """按本机账号名硬抹。账号名短于 3 个字符时跳过，否则会误伤普通单词。"""
+    u = (os.environ.get("USERNAME") or os.environ.get("USER") or "").strip()
+    if len(u) < 3:
+        return text
+    try:
+        return re.sub(re.escape(u), "<user>", text, flags=re.I)
+    except Exception:
+        return text
+
+
+def _redact(msg, keep_title=False):
+    """把一条已格式化的日志文本里的敏感片段替换掉。必须是幂等的。"""
+    try:
+        s = str(msg)
+        if not keep_title:
+            s = RE_TITLE.sub("title=<redacted>", s)
+            s = RE_TITLE_BARE.sub("title=<redacted>", s)
+        s = RE_WIN_USER.sub(r"\1<user>", s)
+        s = RE_WIN_USER_FWD.sub(r"\1<user>", s)
+        s = RE_POSIX_USER.sub(r"\1<user>", s)
+        s = RE_ABS_WIN.sub(r"\1\\…\\\3", s)
+        s = RE_UNC.sub(r"\\\\<unc>\\", s)
+        return _strip_own_username(s)
+    except Exception:
+        return "<log msg unprintable>"
+
+
+def _clean_historical(text):
+    """导出/迁移时对旧日志再洗一遍：详细模式写的行保留标题，但路径照洗。"""
+    out = []
+    for line in text.splitlines():
+        if "] [V] " in line:
+            out.append(_redact(line, keep_title=True))
+        else:
+            out.append(_redact(line))
+    return "\n".join(out)
+
+
+def _migrate_legacy_log():
+    """升级后第一次启动：把旧版本写下的明文标题就地洗掉。
+
+    老日志里可能已经有聊天对象名、文档名——改代码不会清掉历史，只能重写。
+    """
+    try:
+        if not os.path.exists(LOG_PATH):
+            return False
+        size = os.path.getsize(LOG_PATH)
+        with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+            if size > 8 * 1024 * 1024:          # 太大只洗尾部，别让启动卡住
+                f.seek(size - 2 * 1024 * 1024)
+                f.readline()
+            text = f.read()
+        if "title='" not in text and 'title="' not in text:
+            return False
+        cleaned = _clean_historical(text)
+        cleaned += "\n[%s] legacy log redacted on upgrade\n" % time.strftime(
+            "%Y-%m-%d %H:%M:%S")
+        tmp = LOG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(cleaned)
+        os.replace(tmp, LOG_PATH)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(LOG_PATH + ".tmp"):
+                os.remove(LOG_PATH + ".tmp")
+        except Exception:
+            pass
+        return False
+
+
+def _set_verbose(v, cfg=None):
+    global VERBOSE
+    VERBOSE = bool(v)
+    if isinstance(cfg, dict):
+        cfg["diag_verbose"] = VERBOSE
+        cfg["diag_verbose_ts"] = int(time.time()) if VERBOSE else 0
+    log("verbose diag %s" % ("ON: window titles will be logged"
+                             if VERBOSE else "OFF"))
+
+
+def _boot_log_state(cfg):
+    """启动时读详细开关；超过 7 天自动关，避免用户开了忘记关。"""
+    global VERBOSE
+    v = bool(cfg.get("diag_verbose"))
+    ts = int(cfg.get("diag_verbose_ts") or 0)
+    if v and ts and time.time() - ts > 7 * 86400:
+        cfg["diag_verbose"] = False
+        cfg["diag_verbose_ts"] = 0
+        VERBOSE = False
+        save_config(cfg)
+        log("verbose auto-off after 7 days")
+        return
+    VERBOSE = v
+    if v:
+        log("verbose diag ON: window titles will be logged until turned off")
+
+
+# ---------------------------------------------------------------- 日志
+_LOGGED = 0
+_LOG_DEAD_UNTIL = 0.0
+LOG_DISABLED = False
+
+
+def _rotate_log():
+    """2MB 轮转 .1/.2；被占用就退避 10 分钟；超过硬上限直接停写。
+
+    绝不抛异常——日志出问题不能影响截图主流程。
+    """
+    global _LOG_DEAD_UNTIL, LOG_DISABLED
+    now = time.time()
+    try:
+        size = os.path.getsize(LOG_PATH)
+    except OSError:
+        return
+    if size > LOG_HARD_CAP:
+        LOG_DISABLED = True
+        return
+    if now < _LOG_DEAD_UNTIL or size < LOG_MAX_BYTES:
+        return
+    try:
+        last = "%s.%d" % (LOG_PATH, LOG_KEEP - 1)
+        if os.path.exists(last):
+            os.remove(last)
+        for i in range(LOG_KEEP - 1, 0, -1):
+            src = LOG_PATH if i == 1 else "%s.%d" % (LOG_PATH, i - 1)
+            dst = "%s.%d" % (LOG_PATH, i)
+            if os.path.exists(src):
+                os.replace(src, dst)
+    except OSError:
+        _LOG_DEAD_UNTIL = now + LOG_DEAD_SECONDS
+
+
+def log(msg):
+    global _LOGGED
+    if LOG_DISABLED:
+        return
+    try:
+        text = _redact(str(msg), keep_title=VERBOSE)
+        if VERBOSE:
+            text = "[V] " + text
+        _LOGGED += 1
+        if _LOGGED >= LOG_CHECK_EVERY:
+            _LOGGED = 0
+            _rotate_log()
+            if LOG_DISABLED:
+                return
+        with open(LOG_PATH, "a", encoding="utf-8", errors="replace") as f:
+            f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+    except Exception:
+        pass
+
+
+def _log_head(n=LOG_HEAD_LINES):
+    """日志前 n 行：启动上下文（版本/热键/目录/语言）在最上面，截尾会丢。"""
+    try:
+        out = []
+        with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+            for _i in range(n):
+                line = f.readline()
+                if not line:
+                    break
+                out.append(line.rstrip("\n"))
+        return "\n".join(out)
+    except OSError:
+        return ""
+
+
+def _log_tail(max_bytes=LOG_TAIL_BYTES):
+    """日志尾部（默认 512KB）。返回 (text, total_bytes, total_lines)。"""
+    try:
+        size = os.path.getsize(LOG_PATH)
+        with open(LOG_PATH, "rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()                 # 丢掉被截断的半行
+            raw = f.read()
+        text = raw.decode("utf-8", "replace")
+        if not text.endswith("\n"):
+            text = text.rsplit("\n", 1)[0]   # 丢弃正在写的残行
+        return text, size, text.count("\n")
+    except OSError:
+        return "", 0, 0
+
+
+# ---------------------------------------------------------------- 崩溃现场
+_FAULT_FILE = None
+
+
+def _crash_files():
+    try:
+        return sorted(n for n in os.listdir(DATA_DIR)
+                      if n.startswith("crash_") and n.endswith(".txt"))
+    except OSError:
+        return []
+
+
+def _prune_crashes():
+    try:
+        files = _crash_files()
+        for n in files[:-CRASH_KEEP]:
+            os.remove(os.path.join(DATA_DIR, n))
+    except OSError:
+        pass
+
+
+def _newest_crash():
+    files = _crash_files()
+    return files[-1] if files else ""
+
+
+def _write_crash_file(kind, text):
+    """崩溃现场落盘（已脱敏），保留最近 CRASH_KEEP 个。"""
+    try:
+        name = "crash_%s_%d.txt" % (time.strftime("%Y%m%d_%H%M%S"), os.getpid())
+        path = _data_path(name)
+        head = ("kind=%s\nwhen=%s\npid=%d\nver=%s\nexe=%s\n---\n"
+                % (kind, time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(),
+                   APP_VERSION, _safe_path(sys.executable)))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(head + _redact(str(text)))
+        _prune_crashes()
+        return path
+    except Exception:
+        return ""
+
+
+def _install_faulthandler():
+    """硬崩溃（访问违例/栈溢出）只有 faulthandler 能留下栈。
+
+    windowed + onefile 下 sys.stderr 是 None，必须显式给一个持久目录里的
+    文件；二进制追加、无缓冲，崩溃瞬间才不会丢最后几行。
+    """
+    global _FAULT_FILE
+    try:
+        _FAULT_FILE = open(_data_path("crash_fault.log"), "ab", buffering=0)
+        faulthandler.enable(file=_FAULT_FILE, all_threads=True)
+        return True
+    except Exception:
+        return False
+
+
+def _excepthook(tp, val, tb):
+    text = "".join(traceback.format_exception(tp, val, tb))
+    _write_crash_file("uncaught", text)
+    log("uncaught exception:\n" + text)
+
+
+def _thread_excepthook(args):
+    text = "".join(traceback.format_exception(
+        args.exc_type, args.exc_value, args.exc_traceback))
+    _write_crash_file("thread", text)
+
+
+def _install_crash_handlers():
+    _install_faulthandler()
+    try:
+        sys.excepthook = _excepthook
+        threading.excepthook = _thread_excepthook
+    except Exception:
+        pass
+
+
+def _mark_run_start():
+    try:
+        with open(_data_path("running.flag"), "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "ts": int(time.time()),
+                       "ver": APP_VERSION}, f)
+    except Exception:
+        pass
+
+
+def _mark_run_clean():
+    """正常退出。必须在 os._exit 之前调用，顺序反了每次都会被判成崩溃。"""
+    try:
+        os.remove(_data_path("running.flag"))
+    except OSError:
+        pass
+
+
+def _last_run_abnormal(cfg):
+    """上次是否非正常退出。返回 ("crash", 文件名) / ("kill", "") / ("", "")。"""
+    if not os.path.exists(_data_path("running.flag")):
+        return "", ""
+    name = _newest_crash()
+    if name and name != (cfg.get("diag_seen_crash") or ""):
+        return "crash", name
+    return "kill", ""
+
+
+# ---------------------------------------------------------------- 诊断包
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+
+FOLDERID_DESKTOP = "B4BFCC3A-DB2C-424C-B029-7FE99A87C641"
+KF_FLAG_DONT_VERIFY = 0x00004000
+
+
+def _guid_from_str(s):
+    p = s.split("-")
+    g = GUID()
+    g.Data1 = int(p[0], 16)
+    g.Data2 = int(p[1], 16)
+    g.Data3 = int(p[2], 16)
+    b = bytes.fromhex(p[3] + p[4])
+    for i in range(8):
+        g.Data4[i] = b[i]
+    return g
+
+
+def _known_desktop():
+    """SHGetKnownFolderPath(FOLDERID_Desktop)。
+
+    只有它能正确处理 OneDrive 文件夹保护和企业重定向；拿 expanduser 拼
+    "\\Desktop" 在那些机器上会指向一个空壳目录。
+    """
+    try:
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(GUID), wintypes.DWORD, wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_void_p)]
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+        ole32.OleInitialize.restype = ctypes.c_long
+        ole32.OleInitialize.argtypes = [ctypes.c_void_p]
+        ole32.OleUninitialize.restype = None
+        hr_ole = ole32.OleInitialize(None)
+        p = ctypes.c_void_p()
+        try:
+            hr = shell32.SHGetKnownFolderPath(
+                ctypes.byref(_guid_from_str(FOLDERID_DESKTOP)),
+                KF_FLAG_DONT_VERIFY, None, ctypes.byref(p))
+            if hr == 0 and p.value:
+                return ctypes.wstring_at(p.value)
+            return ""
+        finally:
+            if p.value:
+                ole32.CoTaskMemFree(p)
+            if hr_ole == 0:
+                ole32.OleUninitialize()
+    except Exception:
+        return ""
+
+
+def _dir_writable(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".snip_probe")
+        with open(probe, "wb") as f:
+            f.write(b"1")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
+def _desktop_candidates():
+    out = []
+    d = _known_desktop()
+    if d:
+        out.append(d)
+    home = os.path.expanduser("~")
+    out.append(os.path.join(home, "Desktop"))
+    od = os.environ.get("OneDrive")
+    if od:
+        out.append(os.path.join(od, "Desktop"))
+    pub = os.environ.get("PUBLIC") or r"C:\Users\Public"
+    out.append(os.path.join(pub, "Desktop"))
+    out.append(DATA_DIR)
+    seen, uniq = set(), []
+    for p in out:
+        k = p.lower()
+        if k not in seen:
+            seen.add(k)
+            uniq.append(p)
+    return uniq
+
+
+def _gather_sysinfo(app):
+    info = {"app_version": APP_VERSION, "frozen": FROZEN,
+            "exe": _safe_path(sys.executable),
+            "python": platform.python_version(),
+            "bits": 8 * ctypes.sizeof(ctypes.c_void_p),
+            "os": platform.platform()}
+    try:
+        info["windows_build"] = platform.win32_ver()[1]
+    except Exception:
+        info["windows_build"] = ""
+    try:
+        dpi = int(user32.GetDpiForSystem())
+    except Exception:
+        dpi = 96
+    info["dpi"] = dpi
+    info["scale"] = "%.2f" % (dpi / 96.0)
+    try:
+        info["screens"] = "count=%d virtual=(%d,%d,%d,%d)" % (
+            user32.GetSystemMetrics(80), app.vx, app.vy, app.vw, app.vh)
+    except Exception:
+        info["screens"] = ""
+    info["hotkey"] = app.hotkey_label
+    info["hotkey_ok"] = bool(getattr(app, "hotkey_snip", None))
+    info["save_dir"] = _safe_path(app.save_dir, probe=True)
+    info["long_enabled"] = bool(getattr(app, "long_enabled", True))
+    info["verbose"] = bool(getattr(app, "diag_verbose", False))
+    return info
+
+
+def _sysinfo_kv(app):
+    info = _gather_sysinfo(app)
+    keys = ("app_version", "frozen", "exe", "python", "bits", "os",
+            "windows_build", "dpi", "scale", "screens", "hotkey",
+            "hotkey_ok", "save_dir", "long_enabled", "verbose")
+    return "\n".join("%s=%s" % (k, info.get(k, "")) for k in keys) + "\n"
+
+
+def build_report(app, log_text, total_bytes, total_lines):
+    """人读版报告。第一段必须是「本机生成、不上传、脱敏尽力而为」。"""
+    info = _gather_sysinfo(app)
+    lines = [
+        "snip diag report",
+        "This report is generated on the user's machine. Nothing is uploaded.",
+        "Redaction is best-effort, not a guarantee.",
+        "",
+        "generated      = %s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+    ]
+    for k in ("app_version", "frozen", "exe", "python", "bits", "os",
+              "windows_build", "dpi", "scale", "screens", "hotkey",
+              "hotkey_ok"):
+        lines.append("%-14s = %s" % (k, info.get(k, "")))
+    lines.append("%-14s = %s" % ("config", "save_dir=%s long=%s verbose=%s" % (
+        info["save_dir"], info["long_enabled"], info["verbose"])))
+    lines.append("%-14s = total_bytes=%d total_lines=%d truncated=%s"
+                 % ("log", total_bytes, total_lines,
+                    "yes" if total_bytes > LOG_TAIL_BYTES else "no"))
+    stats = {}
+    for key, needle in (("long_step", "long +"), ("long_pick", "long pick"),
+                        ("long_end", "long shot end"), ("saved", "saved "),
+                        ("copied", "copied "), ("hover", "hover cls="),
+                        ("error", "error")):
+        stats[key] = log_text.count(needle)
+    lines.append("%-14s = %s" % ("log_stats", " ".join(
+        "%s=%d" % (k, v) for k, v in stats.items())))
+    last_err = ""
+    for line in reversed(log_text.splitlines()):
+        low = line.lower()
+        if "error" in low or "traceback" in low or "exception" in low:
+            last_err = line[:200]
+            break
+    lines.append("%-14s = %s" % ("last_error", last_err or "(none)"))
+    crash = _newest_crash()
+    lines.append("%-14s = %s" % ("crash_latest", crash or "(none)"))
+    lines.append("%-14s = %d" % ("crash_count", len(_crash_files())))
+    lines.append("%-14s = %s" % ("redaction", "on v1 title_ids=session-local"))
+    # 真·漏网指标：还留着原始用户目录或本机账号名的行数。
+    # 我们自己的 C://…//xxx 不算——那是脱敏后的正常形态。
+    uname = (os.environ.get("USERNAME") or "").lower()
+    residual = 0
+    for line in log_text.splitlines():
+        low = line.lower()
+        if "\\users\\" in low or (len(uname) >= 3 and uname in low):
+            residual += 1
+    lines.append("%-14s = %d" % ("residual_paths", residual))
+    try:
+        lines.append("%-14s = %s" % ("log_sha1", hashlib.sha1(
+            log_text.encode("utf-8", "replace")).hexdigest()[:16]))
+    except Exception:
+        pass
+    return "\n".join(lines) + "\n"
+
+
+def _diag_readme():
+    return (
+        "This diagnostic bundle was generated locally by SnipTool.\n"
+        "Nothing is uploaded.\n"
+        "\u672c\u6587\u4ef6\u7531\u672c\u673a\u751f\u6210\uff0c"
+        "\u7a0b\u5e8f\u4e0d\u4f1a\u4e0a\u4f20\u4efb\u4f55\u5185\u5bb9\u3002\n"
+        "\n"
+        "report.txt   environment + log statistics\n"
+        "snip.log     redacted log (window titles become #id, paths lose the user name)\n"
+        "config.json  redacted copy\n"
+        "crash/       crash dumps, if any\n"
+        "\n"
+        "Redaction is best-effort, not a guarantee.\n"
+        "Please open report.txt and snip.log before sharing them publicly.\n"
+        "\u8131\u654f\u662f\u5c3d\u529b\u800c\u4e3a\uff0c\u516c\u5f00\u524d"
+        "\u8bf7\u81ea\u5df1\u770b\u4e00\u773c\u3002\n"
+    )
+
+
+def export_diagnostics(app):
+    """生成诊断 zip。返回 (path, status)，status ∈ {"ok","fallback","fail"}。
+
+    零网络、零上传；先写 .part 再原子替换，绝不留下半个 zip。
+    """
+    tail, total, nlines = _log_tail()
+    head = _clean_historical(_log_head())      # 头部也要洗，别漏明文
+    cleaned = _clean_historical(tail)
+    if head:
+        body = head + "\n--- truncated ---\n" + cleaned
+    else:
+        body = cleaned
+    report = build_report(app, cleaned, total, nlines)
+    cfg = dict(app.cfg)
+    cfg["save_dir"] = _safe_path(app.save_dir, probe=True)
+    cfg["_redacted"] = True
+    cfg["_note"] = "save_dir: [N] = N hidden middle segments"
+    name = "SnipTool-diag-%s.zip" % time.strftime("%Y%m%d-%H%M%S")
+
+    for target in _desktop_candidates():
+        if not _dir_writable(target):
+            continue
+        path = os.path.join(target, name)
+        part = path + ".part"
+        try:
+            with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED, 9) as z:
+                z.writestr("report.txt", report)
+                z.writestr("sysinfo.txt", _sysinfo_kv(app))
+                z.writestr("README.txt", _diag_readme())
+                z.writestr("snip.log", body)
+                z.writestr("config.json",
+                           json.dumps(cfg, ensure_ascii=False, indent=2))
+                for n in _crash_files()[-3:]:
+                    try:
+                        with open(_data_path(n), "r", encoding="utf-8",
+                                  errors="replace") as f:
+                            z.writestr("crash/" + n, _redact(f.read()))
+                    except OSError:
+                        pass
+            os.replace(part, path)
+            return path, ("ok" if target != DATA_DIR else "fallback")
+        except Exception:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            continue
+    return "", "fail"
+
+
+# ---------------------------------------------------------------- 常量
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_PAINT = 0x000F
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_VSCROLL = 0x0115
+WM_MOUSEWHEEL = 0x020A
+MOUSEEVENTF_WHEEL = 0x0800
+SB_LINEUP = 0
+SB_LINEDOWN = 1
+GWL_STYLE = -16
+WS_VSCROLL = 0x00200000
+WM_MOUSEMOVE = 0x0200
+SMTO_ABORTIFHUNG = 0x0002
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_HOTKEY = 0x0312
+WH_KEYBOARD_LL = 13
+HC_ACTION = 0
+LLKHF_UP = 0x80
+WM_SETCURSOR = 0x0020
+
+WS_POPUP = 0x80000000
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+GWL_EXSTYLE = -20
+
+SW_HIDE = 0
+SW_SHOW = 5
+SW_SHOWNOACTIVATE = 4
+
+ULW_ALPHA = 0x00000002
+AC_SRC_OVER = 0x00
+AC_SRC_ALPHA = 0x01
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
+
+VK_ESCAPE = 0x1B
+VK_SPACE = 0x20
+VK_RETURN = 0x0D
+VK_MBUTTON = 0x04
+VK_UP = 0x26        # ↑
+VK_DOWN = 0x28      # ↓
+VK_NEXT = 0x22      # PageDown
+VK_PRIOR = 0x21     # PageUp
+WHEEL_DELTA = 120
+KEYEVENTF_KEYUP = 0x0002
+MONITOR_DEFAULTTONEAREST = 2
+VK_A = 0x41
+VK_Q = 0x51
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_SHIFT = 0x10
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
+
+SW_RESTORE = 9
+
+# DWM 窗口属性
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_CLOAKED = 14
+
+PM_REMOVE = 0x0001
+IDC_CROSS = 32515
+IDC_ARROW = 32512
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+SM_CXSCREEN = 0
+SM_CYSCREEN = 1
+
+CF_DIB = 8
+GMEM_MOVEABLE = 0x0002
+DIB_RGB_COLORS = 0
+BI_RGB = 0
+
+HWND_TOPMOST = -1
+HWND_MESSAGE = -3
+IDI_ARROW = 32512          # 标准箭头图标，托盘图标提取失败时的兜底
+
+WM_COMMAND = 0x0111
+WM_SYSCOMMAND = 0x0112
+WM_RBUTTONUP = 0x0205
+WM_LBUTTONDBLCLK = 0x0203
+WM_APP = 0x8000
+WM_TRAY = WM_APP + 1
+WM_ALREADY_RUNNING = WM_APP + 2
+WM_OPEN_SETTINGS = WM_APP + 3
+
+NIM_ADD = 0
+NIM_MODIFY = 1
+NIM_DELETE = 2
+NIF_MESSAGE = 0x00000001
+NIF_ICON = 0x00000002
+NIF_TIP = 0x00000004
+
+MF_STRING = 0x00000000
+MF_SEPARATOR = 0x00000800
+TPM_RIGHTBUTTON = 0x0002
+TPM_RETURNCMD = 0x0100
+
+TRAY_ID = 1
+CMD_SNIP = 101
+CMD_FOLDER = 102
+CMD_QUIT = 103
+CMD_SETTINGS = 104
+
+# 设置窗口
+WS_OVERLAPPED = 0x00000000
+WS_CAPTION = 0x00C00000
+WS_SYSMENU = 0x00080000
+WS_CHILD = 0x40000000
+WS_VISIBLE = 0x10000000
+WS_BORDER = 0x00800000
+WS_TABSTOP = 0x00010000
+ES_AUTOHSCROLL = 0x0080
+BS_PUSHBUTTON = 0x00000000
+BS_DEFPUSHBUTTON = 0x00000001
+SS_LEFT = 0x00000000
+WM_SETFONT = 0x0030
+WM_GETTEXT = 0x000D
+WM_SETTEXT = 0x000C
+WM_ERASEBKGND = 0x0014
+WM_CTLCOLORSTATIC = 0x0138
+WM_INITDIALOG = 0x0110
+BN_CLICKED = 0
+EN_CHANGE = 0x0300
+SW_SHOWNORMAL = 1
+SW_SHOWNA = 8
+COLOR_BTNFACE = 15
+DEFAULT_CHARSET = 1
+FW_NORMAL = 400
+CLEARTYPE_QUALITY = 5
+BIF_RETURNONLYFSDIRS = 0x0001
+BIF_EDITBOX = 0x0010
+BIF_NEWDIALOGSTYLE = 0x0040
+
+IDC_PATH = 1001
+IDC_BROWSE = 1002
+IDC_HOTKEY = 1003
+IDC_OK = 1004
+IDC_CANCEL = 1005
+IDC_LBL_DIR = 1006
+IDC_LBL_HK = 1007
+IDC_HINT = 1008
+IDC_LONG = 1009
+IDC_LONG_HINT = 1010
+IDC_DIAG = 1011
+IDC_DIAG_EXPORT = 1012
+IDC_DIAG_HINT = 1013
+
+BM_SETCHECK = 0x00F1
+BM_GETCHECK = 0x00F0
+BST_UNCHECKED = 0
+BST_CHECKED = 1
+BS_AUTOCHECKBOX = 0x00000003
+
+LRESULT = ctypes.c_ssize_t
+ACCENT = (255, 77, 79)
+
+
+# ---------------------------------------------------------------- 结构体
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class SIZE(ctypes.Structure):
+    _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM),
+        ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD),
+        ("pt", POINT),
+    ]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_ubyte),
+        ("BlendFlags", ctypes.c_ubyte),
+        ("SourceConstantAlpha", ctypes.c_ubyte),
+        ("AlphaFormat", ctypes.c_ubyte),
+    ]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", ctypes.c_long),
+        ("biHeight", ctypes.c_long),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", ctypes.c_long),
+        ("biYPelsPerMeter", ctypes.c_long),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+
+WNDPROC = ctypes.WINFUNCTYPE(
+    LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+
+
+class WNDCLASSEX(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+class BROWSEINFOW(ctypes.Structure):
+    _fields_ = [
+        ("hwndOwner", wintypes.HWND),
+        ("pidlRoot", ctypes.c_void_p),
+        # 这里必须是 POINTER(c_wchar) 而不是 LPWSTR(c_wchar_p)：
+        # 后者赋值 create_unicode_buffer 会抛 "incompatible types ... array"，
+        # 之前点“浏览…”就是被这个异常吞掉，界面毫无反应。
+        ("pszDisplayName", ctypes.POINTER(ctypes.c_wchar)),
+        ("lpszTitle", wintypes.LPCWSTR),
+        ("ulFlags", wintypes.UINT),
+        ("lpfn", ctypes.c_void_p),
+        ("lParam", wintypes.LPARAM),
+        ("iImage", ctypes.c_int),
+    ]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", GUID),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+# ---------------------------------------------------------------- API 签名
+user32.DefWindowProcW.restype = LRESULT
+user32.DefWindowProcW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+]
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.CreateWindowExW.argtypes = [
+    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+]
+user32.RegisterClassExW.restype = wintypes.ATOM
+user32.GetDC.restype = wintypes.HDC
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.UpdateLayeredWindow.restype = wintypes.BOOL
+user32.UpdateLayeredWindow.argtypes = [
+    wintypes.HWND, wintypes.HDC, ctypes.POINTER(POINT), ctypes.POINTER(SIZE),
+    wintypes.HDC, ctypes.POINTER(POINT), wintypes.COLORREF,
+    ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD,
+]
+user32.GetMessageW.restype = wintypes.BOOL
+user32.PeekMessageW.restype = wintypes.BOOL
+user32.RegisterHotKey.restype = wintypes.BOOL
+user32.LoadCursorW.restype = wintypes.HANDLE
+user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+user32.SetCursor.restype = wintypes.HANDLE
+user32.SetCursor.argtypes = [wintypes.HANDLE]
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetFocus.argtypes = [wintypes.HWND]
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.DestroyWindow.argtypes = [wintypes.HWND]
+user32.SetWindowPos.argtypes = [
+    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, wintypes.UINT,
+]
+user32.SetTimer.restype = wintypes.UINT
+user32.OpenClipboard.argtypes = [wintypes.HWND]
+user32.EmptyClipboard.restype = wintypes.BOOL
+user32.CloseClipboard.restype = wintypes.BOOL
+user32.SetClipboardData.restype = wintypes.HANDLE
+user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+
+shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+shell32.ExtractIconExW.restype = wintypes.UINT
+shell32.ExtractIconExW.argtypes = [
+    wintypes.LPCWSTR, ctypes.c_int,
+    ctypes.POINTER(wintypes.HICON), ctypes.POINTER(wintypes.HICON), wintypes.UINT,
+]
+user32.LoadIconW.restype = wintypes.HICON
+user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+user32.CreatePopupMenu.restype = wintypes.HMENU
+user32.AppendMenuW.restype = wintypes.BOOL
+user32.AppendMenuW.argtypes = [
+    wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR
+]
+user32.TrackPopupMenu.restype = wintypes.BOOL
+user32.TrackPopupMenu.argtypes = [
+    wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+]
+user32.DestroyMenu.restype = wintypes.BOOL
+user32.DestroyMenu.argtypes = [wintypes.HMENU]
+user32.SetMenuDefaultItem.restype = wintypes.BOOL
+user32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+# 这几个必须显式声明：不声明时 ctypes 把参数当 32 位有符号 int，
+# 滚轮增量 -120 换算成 0xFFFFFF88 会直接 OverflowError（还被 except 吞掉），
+# 表现就是「指令发了但窗口一动不动」。
+user32.SendMessageTimeoutW.restype = LRESULT
+user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+]
+user32.SetCursorPos.restype = wintypes.BOOL
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.mouse_event.restype = None
+user32.mouse_event.argtypes = [
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    ctypes.c_size_t,
+]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetParent.restype = wintypes.HWND
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD)]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.WindowFromPoint.argtypes = [POINT]
+user32.PostMessageW.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+]
+user32.FindWindowW.restype = wintypes.HWND
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+
+user32.UnregisterHotKey.restype = wintypes.BOOL
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetKeyState.restype = ctypes.c_short
+user32.GetKeyState.argtypes = [ctypes.c_int]
+kernel32.GetUserDefaultUILanguage.restype = wintypes.WORD
+kernel32.GetUserDefaultUILanguage.argtypes = []
+user32.SendMessageW.restype = LRESULT
+user32.SendMessageW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+]
+user32.GetDlgItem.restype = wintypes.HWND
+user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.SetWindowTextW.restype = wintypes.BOOL
+user32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [
+    wintypes.HWND, wintypes.LPWSTR, ctypes.c_int
+]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.EnableWindow.restype = wintypes.BOOL
+user32.EnableWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.GetSystemMetrics.restype = ctypes.c_int
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.AdjustWindowRect.restype = wintypes.BOOL
+user32.AdjustWindowRect.argtypes = [
+    ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL
+]
+
+# --- 窗口枚举 / 命中测试 / 位置 ---
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumWindows.restype = wintypes.BOOL
+user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.IsIconic.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetForegroundWindow.argtypes = []
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
+                              wintypes.WPARAM, wintypes.LPARAM)
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC,
+                                     wintypes.HINSTANCE, wintypes.DWORD]
+user32.CallNextHookEx.restype = ctypes.c_ssize_t
+user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int,
+                                  wintypes.WPARAM, wintypes.LPARAM]
+user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+
+
+class KeyHook(object):
+    """长截图期间装低级键盘钩子，吞掉方向键/Enter/Esc。
+
+    目的：在聊天类应用 / 浏览器输入框里截图时，↑ 不会调出历史消息、
+    Enter 不会把输入框内容发出去。钩子回调只做「记事件 + 返回 1」，
+    绝不抓帧/拼接，避免拖慢全局键盘。
+    """
+    CAPTURE = frozenset((0x26, 0x28, 0x21, 0x22, 0x0D, 0x1B))  # ↑↓ PgUp/PgDn Enter Esc
+
+    def __init__(self):
+        self.hook = None
+        self.pressed = set()      # 当前按着的键
+        self.events = []          # 待消费的按下事件
+        self._cb = HOOKPROC(self._proc)   # 必须持有引用，否则被 GC 卸载后崩溃
+
+    def _proc(self, code, wparam, lparam):
+        try:
+            if code == HC_ACTION:
+                st = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT))[0]
+                vk = st.vkCode
+                if vk in self.CAPTURE:
+                    if wparam in (WM_KEYDOWN, 0x0104):   # WM_KEYDOWN / SYSKEYDOWN
+                        if vk not in self.pressed:
+                            self.pressed.add(vk)
+                            self.events.append(vk)
+                        return 1                        # 吞掉：App 收不到
+                    if wparam in (WM_KEYUP, 0x0105):
+                        self.pressed.discard(vk)
+                        return 1
+        except Exception:
+            pass
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def install(self):
+        if self.hook is None:
+            self.hook = user32.SetWindowsHookExW(
+                WH_KEYBOARD_LL, self._cb, kernel32.GetModuleHandleW(None), 0)
+            log("keyboard hook installed=%s" % bool(self.hook))
+
+    def uninstall(self):
+        if self.hook is not None:
+            user32.UnhookWindowsHookEx(self.hook)
+            self.hook = None
+            log("keyboard hook removed")
+
+    def take(self, vk):
+        """消费一次按下事件；返回 True 表示这次确实按下了。"""
+        if vk in self.events:
+            self.events.remove(vk)
+            return True
+        return False
+
+
+WH_CBT = 5
+HCBT_ACTIVATE = 5
+
+
+def run_watching_dialogs(fn):
+    """执行 fn，返回 (结果, 过程中是否真的出现过 #32770 对话框)。
+
+    “用户点了取消”和“对话框根本没弹出来”都会得到 None，只能靠这个标志
+    区分，才敢决定要不要换一种样式重试（否则点取消会立刻又弹一个）。
+    """
+    seen = []
+    hhook = [None]
+
+    def proc(code, wparam, lparam):
+        if code == HCBT_ACTIVATE:
+            buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(wparam, buf, 64)
+            if buf.value == "#32770":
+                seen.append(True)
+        return user32.CallNextHookEx(hhook[0], code, wparam, lparam)
+
+    cb = HOOKPROC(proc)          # 必须持有引用，否则回调被回收会崩
+    try:
+        hhook[0] = user32.SetWindowsHookExW(
+            WH_CBT, cb, None, kernel32.GetCurrentThreadId())
+    except Exception:
+        log("cbt hook failed:\n" + traceback.format_exc())
+    try:
+        return fn(), bool(seen)
+    finally:
+        if hhook[0]:
+            user32.UnhookWindowsHookEx(hhook[0])
+
+
+user32.MonitorFromPoint.restype = wintypes.HMONITOR
+user32.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.WindowFromPoint.argtypes = [POINT]
+user32.keybd_event.restype = None
+user32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, wintypes.UINT,
+                               ctypes.c_size_t]
+
+if dwmapi:
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+    dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
+    ]
+
+gdi32.CreateFontW.restype = wintypes.HANDLE
+gdi32.CreateFontW.argtypes = [
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    wintypes.LPCWSTR,
+]
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+
+shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
+shell32.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BROWSEINFOW)]
+shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
+shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
+ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+
+gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+gdi32.CreateDIBSection.argtypes = [
+    wintypes.HDC, ctypes.POINTER(BITMAPINFO), wintypes.UINT,
+    ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.SelectObject.restype = wintypes.HGDIOBJ
+gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.BitBlt.restype = wintypes.BOOL
+gdi32.BitBlt.argtypes = [
+    wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
+]
+gdi32.GetDIBits.restype = ctypes.c_int
+gdi32.GetDIBits.argtypes = [
+    wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+    ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), wintypes.UINT,
+]
+SRCCOPY = 0x00CC0020
+DIB_RGB_COLORS = 0
+
+kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+
+ERROR_ALREADY_EXISTS = 183
+
+
+def acquire_single_instance():
+    """已有实例在跑时返回 None，避免重复注册热键。"""
+    h = kernel32.CreateMutexW(None, False, "SnipToolSingleInstanceMutex")
+    if not h:
+        return True
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        return None
+    return h
+
+
+def force_foreground(hwnd):
+    """把目标窗口切到前台 —— 用户自己的键盘（PgDn / 方向键）才能滚得动。"""
+    try:
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+        cur = kernel32.GetCurrentThreadId()
+        tid = user32.GetWindowThreadProcessId(hwnd, None)
+        attached = False
+        if tid and tid != cur:
+            attached = bool(user32.AttachThreadInput(cur, tid, True))
+        user32.SetForegroundWindow(hwnd)
+        if attached:
+            user32.AttachThreadInput(cur, tid, False)
+        return user32.GetForegroundWindow() == hwnd
+    except Exception:
+        return False
+
+
+def set_dpi_aware():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+_FONT_CACHE = {}
+
+
+def _font_fit(draw, text, max_w, sizes=(14, 13, 12, 11, 10)):
+    """窄窗口下自动缩字号，避免提示文字被截断。"""
+    for size in sizes:
+        f = _font(size)
+        try:
+            if draw.textbbox((0, 0), text, font=f)[2] <= max_w:
+                return f
+        except Exception:
+            return f
+    return _font(sizes[-1])
+
+
+def _font(size):
+    """字体对象缓存 —— 每次渲染都加载 ttc 会明显拖慢帧率。"""
+    hit = _FONT_CACHE.get(size)
+    if hit is not None:
+        return hit
+    font = None
+    for p in (
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ):
+        try:
+            font = ImageFont.truetype(p, size)
+            break
+        except Exception:
+            continue
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=size)
+        except Exception:
+            font = ImageFont.load_default()
+    _FONT_CACHE[size] = font
+    return font
+
+
+def copy_image_to_clipboard(img):
+    """把 PIL 图片以 CF_DIB 写入剪贴板，可直接 Ctrl+V 粘贴。"""
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, "BMP")
+    dib = buf.getvalue()[14:]
+    buf.close()
+
+    if not user32.OpenClipboard(None):
+        log("OpenClipboard failed")
+        return False
+    try:
+        user32.EmptyClipboard()
+        h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
+        if not h:
+            log("GlobalAlloc failed")
+            return False
+        p = kernel32.GlobalLock(h)
+        if not p:
+            log("GlobalLock failed")
+            return False
+        ctypes.memmove(p, dib, len(dib))
+        kernel32.GlobalUnlock(h)
+        if not user32.SetClipboardData(CF_DIB, h):
+            log("SetClipboardData failed")
+            return False
+        return True
+    except Exception:
+        log(traceback.format_exc())
+        return False
+    finally:
+        user32.CloseClipboard()
+
+
+# ---------------------------------------------------------------- 窗口识别
+# 这些窗口不参与「悬停选中」：自己的窗、桌面、任务栏、系统浮层
+_SKIP_CLASSES = {
+    "SnipToolWindowClass", "SnipToolSettingsClass",
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow", "TaskListThumbnailWnd", "ForegroundStaging",
+    "MultitaskingViewFrame", "ApplicationManager_DesktopShellWindow",
+    "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow",
+}
+
+
+def _win_rect(hwnd):
+    """窗口可见外框（DWM 值更准，能排除 Win10 那圈透明阴影）。"""
+    rect = wintypes.RECT()
+    if dwmapi:
+        hr = dwmapi.DwmGetWindowAttribute(
+            hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+            ctypes.byref(rect), ctypes.sizeof(rect))
+        if hr == 0 and rect.right > rect.left and rect.bottom > rect.top:
+            return (rect.left, rect.top, rect.right, rect.bottom)
+    if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return (rect.left, rect.top, rect.right, rect.bottom)
+    return None
+
+
+def _win_class(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    n = user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value if n else ""
+
+
+def _win_title(hwnd):
+    n = user32.GetWindowTextLengthW(hwnd)
+    if n <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(n + 2)
+    user32.GetWindowTextW(hwnd, buf, n + 2)
+    return buf.value.strip()
+
+
+def _is_cloaked(hwnd):
+    """UWP / 已隐藏的「幽灵窗口」——桌面上看不见，但会被枚举到。"""
+    if not dwmapi:
+        return False
+    val = wintypes.DWORD(0)
+    hr = dwmapi.DwmGetWindowAttribute(
+        hwnd, DWMWA_CLOAKED, ctypes.byref(val), ctypes.sizeof(val))
+    return hr == 0 and val.value != 0
+
+
+def monitor_rect_at(px, py):
+    """光标所在显示器的整屏矩形（桌面/无窗口时兜底用）。"""
+    try:
+        hmon = user32.MonitorFromPoint(POINT(px, py), MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return None
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return None
+        r = mi.rcMonitor
+        if r.right > r.left and r.bottom > r.top:
+            return (r.left, r.top, r.right, r.bottom)
+    except Exception:
+        pass
+    return None
+
+
+def hit_test_window(px, py):
+    """按 Z 序找鼠标点下最上层的可见窗口，返回 (hwnd, rect, title, cls)。
+
+    找不到窗口（桌面、任务栏空白处）时退回「光标所在显示器整屏」，
+    这样桌面上也有高亮，用户能看出会截到哪块。
+    """
+    found = []
+
+    def _cb(hwnd, _lp):
+        try:
+            cls = _win_class(hwnd)
+            if cls in _SKIP_CLASSES:
+                return True
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            if _is_cloaked(hwnd):
+                return True
+            if user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT:
+                return True
+            rc = _win_rect(hwnd)
+            if not rc:
+                return True
+            x1, y1, x2, y2 = rc
+            if x2 - x1 < 40 or y2 - y1 < 40:
+                return True
+            if not (x1 <= px < x2 and y1 <= py < y2):
+                return True
+            found.append((hwnd, rc, _win_title(hwnd), cls))
+            return False
+        except Exception:
+            return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    if found:
+        return found[0]
+    rc = monitor_rect_at(px, py)
+    if rc:
+        return (None, rc, "", "__screen__")
+    return None
+
+
+# ---------------------------------------------------------------- 长截图拼接
+def grab_rect_gdi(x, y, w, h):
+    """只抓屏幕上的一块矩形（GDI BitBlt），返回 RGB Image，失败返回 None。
+
+    长截图对帧率很敏感：全屏 ImageGrab 一帧约 34ms，再加等待只有 8fps，
+    滚轮快一点一帧就滚过大半屏，拼接必然断。BitBlt 只拷需要的那块，
+    实测能到 20fps 以上，快速滚动时才接得住。
+    """
+    hdc_screen = None
+    dc = None
+    bmp = None
+    old = None
+    try:
+        hdc_screen = user32.GetDC(None)
+        if not hdc_screen:
+            return None
+        dc = gdi32.CreateCompatibleDC(hdc_screen)
+        bmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
+        if not dc or not bmp:
+            return None
+        old = gdi32.SelectObject(dc, bmp)
+        if not gdi32.BitBlt(dc, 0, 0, w, h, hdc_screen, x, y, SRCCOPY):
+            return None
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h        # 负数 = 自上而下，和屏幕顺序一致
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0
+        buf = ctypes.create_string_buffer(w * h * 4)
+        if not gdi32.GetDIBits(dc, bmp, 0, h, buf, ctypes.byref(bmi),
+                               DIB_RGB_COLORS):
+            return None
+        return Image.frombytes("RGB", (w, h), buf, "raw", "BGRX", 0, 1)
+    except Exception:
+        return None
+    finally:
+        try:
+            if dc and old:
+                gdi32.SelectObject(dc, old)
+            if bmp:
+                gdi32.DeleteObject(bmp)
+            if dc:
+                gdi32.DeleteDC(dc)
+            if hdc_screen:
+                user32.ReleaseDC(None, hdc_screen)
+        except Exception:
+            pass
+
+
+def _row_sigs(img, x0, x1):
+    """逐行取签名（避开左右两侧的滚动条/边栏）。"""
+    w, h = img.size
+    x0 = max(0, min(x0, w - 1))
+    x1 = max(x0 + 1, min(x1, w))
+    data = img.crop((x0, 0, x1, h)).tobytes()
+    stride = (x1 - x0) * 3
+    mv = memoryview(data)
+    return [hash(mv[i * stride:(i + 1) * stride]) for i in range(h)]
+
+
+def find_scroll_shift(sig_a, sig_b, min_shift=4, max_ratio=0.94,
+                      bottom=0, stats=None):
+    """算出两帧之间内容上移了多少行（正向 = 向下滚动）。
+
+    做法：逐行签名投票。A 的第 y 行若等于 B 的第 v 行，则候选位移 d = y - v
+    得一票；真实位移会拿到压倒性票数。这样对「顶部有固定栏」「光标闪烁」
+    这类干扰都不敏感，也不需要事先知道滚动步长。
+
+    min_shift 默认 4 而不是 12：高精度滚轮、平滑滚动、方向键微调一次可能
+    只挪几个像素，门槛太高就会出现「滚了但完全不拼」。
+    max_ratio 允许位移到窗口高度的 94%，滚得快时重叠很少也尽量接上，
+    而不是直接判 0 丢掉（丢了就再也对不上了）。
+    bottom 是底部固定栏高度（状态栏等），复核时必须排除，否则正确位移会
+    被这些「永远不动」的行拉低匹配率而误判为失败。
+    stats 传入 dict 时会填入诊断信息，便于日志定位「为什么没拼上」。
+    """
+    h = len(sig_a)
+    if h != len(sig_b) or h < 120:
+        if stats is not None:
+            stats["why"] = "size"
+        return 0
+    upper = max(min_shift, min(h - min_shift, int(h * max_ratio)))
+    pos_b = {}
+    for y in range(h):
+        pos_b.setdefault(sig_b[y], []).append(y)
+
+    votes = {}
+    samples = 0
+    for y_a in range(0, h, 3):
+        cands = pos_b.get(sig_a[y_a])
+        if not cands or len(cands) > 40:   # 太常见的内容判为歧义，跳过
+            continue
+        samples += 1
+        for v in cands:
+            d = y_a - v
+            if min_shift <= d <= upper:
+                votes[d] = votes.get(d, 0) + 1
+    if stats is not None:
+        stats["samples"] = samples
+        stats["cand"] = len(votes)
+    if not votes or samples < 8:
+        if stats is not None:
+            stats["why"] = "no-votes"
+        return 0
+
+    # 票数优先，同票取较小位移（更保守，宁可少拼不可错拼）
+    best_d, best_v = max(votes.items(), key=lambda kv: (kv[1], -kv[0]))
+    # 小位移更容易撞车（相邻文字行本来就相似），要求更高票占比
+    need = 0.45 if best_d < 16 else 0.25
+    if best_v < max(5, int(samples * need)):
+        if stats is not None:
+            stats["why"] = "weak-votes"
+            stats["best"] = (best_d, best_v)
+        return 0
+
+    # 抽样复核：B 的第 y 行应当等于 A 的第 y+d 行。
+    # 采样范围按「重叠区」的比例取（而不是整窗比例）：位移大时重叠区很小，
+    # 若还按整窗取点会落到重叠区之外，把正确位移判成错误。
+    overlap = h - best_d
+    lo = max(1, int(overlap * 0.20))
+    hi = max(lo + 1, int(overlap * 0.92) - max(0, min(bottom, h // 3)))
+    if hi - lo < 8:
+        lo = max(1, hi - 8)
+    # 复核优先挑「整段里只出现过一次」的行：空白行、分隔线这类重复行对
+    # 任何位移都成立，拿它们投票会锁死在一个假位移上（整屏留白时最明显）。
+    cnt = {}
+    for s in sig_a:
+        cnt[s] = cnt.get(s, 0) + 1
+    uniq = [y for y in range(lo, hi) if cnt.get(sig_a[y], 0) == 1]
+    if len(uniq) >= 8:
+        if len(uniq) > 24:
+            uniq = uniq[::len(uniq) // 24][:24]
+        ys = uniq
+    else:
+        step = max(1, (hi - lo) // 16)
+        ys = list(range(lo, hi, step))
+    ok = tot = 0
+    for y in ys:
+        if y + best_d >= h:
+            continue
+        tot += 1
+        if sig_a[y + best_d] == sig_b[y]:
+            ok += 1
+    ratio = (ok * 100 // tot) if tot else 0
+    if stats is not None:
+        stats["best"] = (best_d, best_v)
+        stats["verify"] = ratio
+    # 重叠区越小抽样越不可靠，门槛相应放宽
+    need_ratio = 62 if overlap < h * 0.35 else 72
+    if tot and ratio < need_ratio:
+        if stats is not None:
+            stats["why"] = "verify"
+        return 0
+    return best_d
+
+
+def refine_shift(img_a, img_b, d, bottom=0, top=0, x0=6, x1=None):
+    """投票是整行哈希比出来的，可能差 1-2 行；这里用像素差在附近微调。
+
+    滚动位移差 1 行，拼出来就是一条重复或缺失的细缝，所以值得多花 2ms。
+    只在中间带采样（那里通常是正文，特征最明显），逐像素比整行，避免
+    大片留白行给出「好几个位移都是 0 差异」的假平局。
+    top 是顶部固定栏高度：那一块两帧永远一样，采样落进去等于白比。
+    x0..x1 是实际滚动区的横向范围；识别范围与最终输出范围可以不同。
+    """
+    if d < 2:
+        return d
+    w, h = img_a.size
+    if w < 64 or h < 160:
+        return d
+    if x1 is None:
+        x1 = max(40, w - 26)         # 右侧让开滚动条
+    x0 = max(0, min(x0, w - 2))
+    x1 = max(x0 + 1, min(x1, w))
+    hi = h - max(0, min(bottom, h // 3))
+    best_d, best = d, None
+    for cand in (d - 3, d - 2, d - 1, d, d + 1, d + 2, d + 3):
+        if cand < 2 or cand >= hi - 4:
+            continue
+        # 采样点按重叠区比例取，大位移时不会跑到重叠区外面
+        overlap = hi - cand
+        y0 = max(8, int(overlap * 0.15), top + 4)
+        y1 = max(y0 + 4, int(overlap * 0.90))
+        step = max(6, (y1 - y0) // 9)
+        ys = list(range(y0, y1, step))[:10]
+        if not ys:
+            continue
+        tot = 0.0
+        for y in ys:
+            ra = img_a.crop((x0, y + cand, x1, y + cand + 1))
+            rb = img_b.crop((x0, y, x1, y + 1))
+            tot += ImageStat.Stat(ImageChops.difference(ra, rb)).mean[0]
+        score = tot / len(ys)
+        if best is None or score < best - 0.02:
+            best, best_d = score, cand
+    return best_d
+
+
+def _row_motion(a, b, x0=0, x1=None):
+    """逐行的平均像素差（0-255）：0 = 这行两帧一模一样。
+
+    用像素差而不是行哈希，是为了容忍输入框光标闪烁、进度条微动这类
+    小动画——哈希差一个像素就整行对不上，固定栏就永远测不出来。
+    x0..x1 限定只统计「真正在滚动的那一栏」：多栏窗口（左导航/中内容/右详情）
+    的静态侧栏若参与平均，会把滚动区顶部的正文误判成固定栏，导致每段都
+    少贴一段、长图出现断层。
+    """
+    w, h = a.size
+    if x1 is None or x1 <= x0 or x1 > w:
+        x1 = w
+    if x1 - x0 < 60:
+        x0, x1 = 0, w
+    a2 = a if (x0 == 0 and x1 == w) else a.crop((x0, 0, x1, h))
+    b2 = b if (x0 == 0 and x1 == w) else b.crop((x0, 0, x1, h))
+    d = ImageChops.difference(a2, b2).convert("L").resize((1, h), _BOX)
+    return d.tobytes()
+
+
+def static_bottom(a, b, max_rows, thr=3, x0=0, x1=None):
+    """底部固定栏的高度（状态栏、输入框这类不跟着滚动）。
+
+    判据：两帧在同一位置逐像素相同的行一定是没动的静态区域 —— 滚动过的
+    内容不可能停在原地。从下往上一碰到「连续在动」就停。
+
+    这里用逐行哈希而不是灰度平均差：记事本这类窗口每行只差一个行号，
+    滚动后一行平均只变 1~3 个灰度，和静态状态栏分不开——检测会一路数到
+    扫描上限，触发「整片没动」的保险返回 0，状态栏就被当成正文逐段贴进
+    长图（同时状态栏遮住的那几十行正文哪一段都拍不到，行号开始跳号）。
+    哈希只差一个像素就算变了，能明确分开两者。
+
+    容错：状态栏里可能有闪烁的光标/进度点，允许 1~2 行波动；连续 3 行
+    都在变才认定「这是正文」，避免被单个动画元素提前打断。
+    """
+    h = a.size[1]
+    if h != b.size[1] or max_rows <= 0:
+        return 0
+    sa = _row_sigs(a, x0, x1)
+    sb = _row_sigs(b, x0, x1)
+    limit = min(max_rows, h - 40)
+    n = 0
+    streak = 0
+    for y in range(h - 1, h - limit - 1, -1):
+        if sa[y] != sb[y]:
+            streak += 1
+            if streak >= 3:
+                break
+        else:
+            streak = 0
+            n = h - y
+    if n >= limit:
+        # 一路数到扫描上限都没碰到边界：这一片根本没动（页面到底/大片留白），
+        # 数出来的不可信，放弃，否则会把正文当成固定栏裁掉
+        return 0
+    return n if n >= 12 else 0
+
+
+def static_top(a, b, max_rows, thr=10, x0=0, x1=None):
+    """顶部固定栏的高度（标题栏 / 标签栏 / 地址栏这一条永远不动）。
+
+    向上拼接时新内容是从固定栏下面长出来的，不知道这条有多高，就会把
+    标题栏当成正文重复贴进长图。
+
+    这里用「逐行哈希」而不是像素平均差：像自测页那种每行只差一个行号的
+    内容，滚动后一行也只变几个像素，平均差小到跟工具栏区分不开——检测会
+    把整屏判成静止。哈希只差一个像素就算「变了」，能明确分开两者。
+
+    工具栏里会有会动的小图标/角标，所以允许前 6 行「有变化」而不中断；
+    真正进入正文后几乎每行都在变，很快超过容忍度就停。宁可少排除几像素
+    也不多排除：多排会把正文切掉，少排只是重复一条工具栏。
+    """
+    h = a.size[1]
+    if h != b.size[1] or max_rows <= 0:
+        return 0
+    limit = min(max_rows, h - 40)
+    sa = _row_sigs(a, x0, x1)
+    sb = _row_sigs(b, x0, x1)
+    n = 0
+    bad = 0
+    run = 0
+    cut = None
+    for y in range(limit):
+        if sa[y] != sb[y]:
+            bad += 1
+            run += 1
+            if bad > 6:
+                # 回到这段「连续在变」的起点：容忍的几行动画不能算进正文
+                cut = y - run + 1
+                break
+        else:
+            run = 0
+        n = y + 1
+    if cut is not None:
+        n = cut
+    if n >= limit or n < 12:
+        return 0
+    # 校验：下面确实是一块「在变」的内容，否则可能整屏没滚，别乱裁
+    moved = sum(1 for y in range(n, min(h, n + 60)) if sa[y] != sb[y])
+    if moved < 15:
+        return 0
+    return n
+
+
+# 这些进程里一律不发模拟输入：轮询/注入在带反作弊的对局里会被当成外挂。
+# 只认进程名关键字，命中就退回「不支持」，宁可少支持几个窗口。
+GAME_HINTS = ("league of legends", "leagueclient", "riotclient", "valorant",
+              "csgo", "cs2", "dota2", "tslgame", "pubg", "apex", "overwatch",
+              "genshin", "starrail", "crossfire", "arena breakout",
+              "delta force", "ace-guard", "tenprotect", "anticheat")
+
+
+def _class_name(hwnd):
+    try:
+        buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, buf, 128)
+        return buf.value
+    except Exception:
+        return ""
+
+
+# 这些窗口自己画自己滚，样式里即使带 WS_VSCROLL 也不吃 WM_VSCROLL
+# （Chrome 的 render host 就挂着 WS_VSCROLL 装样子），直接走滚轮通道
+SELF_DRAWN = ("chrome_widgetwin", "chrome_renderwidgethost", "ceftopwindow",
+              "mozilla", "internet explorer_server", "qt5", "qt6")
+
+
+def _self_drawn(hwnd):
+    low = _class_name(hwnd).lower()
+    return any(low.startswith(k) or k in low for k in SELF_DRAWN)
+
+
+def _proc_path(hwnd):
+    """窗口所属进程的 exe 全路径（拿不到就返回空串）。"""
+    try:
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        h = kernel32.OpenProcess(0x1000, False, pid.value)   # QUERY_LIMITED
+        if not h:
+            return ""
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(1024)
+        ok = kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
+        kernel32.CloseHandle(h)
+        return buf.value if ok else ""
+    except Exception:
+        return ""
+
+
+def injection_allowed(hwnd):
+    """能不能对这个窗口发模拟滚轮。
+
+    浏览器、WeGame、Electron 这类窗口不响应滚轮消息（实测 WM_MOUSEWHEEL 发
+    过去毫无反应），只能靠真实输入。真实输入在游戏里有被反作弊判成外挂的
+    风险，所以这里先划死线：进程像游戏 / 窗口是整屏全屏，一律不注入。
+    """
+    if not hwnd:
+        return False
+    low = _proc_path(hwnd).lower()
+    if any(k in low for k in GAME_HINTS):
+        log("long no-inject: game process %s" % _safe_path(low))
+        return False
+    r = _win_rect(hwnd)
+    if not r:
+        return False
+    sw = user32.GetSystemMetrics(0)
+    sh = user32.GetSystemMetrics(1)
+    if (r[2] - r[0]) >= sw - 2 and (r[3] - r[1]) >= sh - 2:
+        log("long no-inject: fullscreen window %s" % (r,))
+        return False
+    return True
+
+
+def find_scroll_target(rect, hwnd=None):
+    """决定用哪条通道滚动这个窗口，返回 (目标, 屏幕矩形, 通道)。
+
+    通道一 "vscroll"：窗口里有带 WS_VSCROLL 的控件，发 WM_VSCROLL 就等于
+        拖它自己的滚动条——不碰鼠标键盘，记事本/资源管理器/列表类都走这条。
+    通道二 "wheel"：Chromium/CEF 这类自绘窗口，没有系统滚动接口，只有真实
+        滚轮能让它动（ShareX 的默认做法也是这个）。有反作弊风险的窗口不发。
+    都不行返回 (None, None, None)，由上层提示「不支持」。
+    """
+    x, y, w, h = rect
+    root = hwnd
+    try:
+        cur = user32.WindowFromPoint(POINT(x + w // 2, y + h // 2))
+    except Exception:
+        cur = None
+    if not root and cur:
+        root = user32.GetAncestor(cur, 2)
+    for _ in (() if _self_drawn(root or cur) else range(8)):
+        if not cur:
+            break
+        try:
+            style = user32.GetWindowLongW(cur, GWL_STYLE)
+        except Exception:
+            style = 0
+        if style & WS_VSCROLL:
+            r = _win_rect(cur)
+            if r and (r[2] - r[0]) >= 80 and (r[3] - r[1]) >= 80:
+                return cur, (r[0], r[1], r[2] - r[0], r[3] - r[1]), "vscroll"
+        try:
+            parent = user32.GetParent(cur)
+        except Exception:
+            parent = None
+        if not parent or parent == cur:
+            break
+        cur = parent
+    # 没有系统滚动接口：退到真实滚轮，但要先过反作弊那道闸
+    if root and injection_allowed(root):
+        r = _win_rect(root)
+        if r and (r[2] - r[0]) >= 160 and (r[3] - r[1]) >= 160:
+            return root, (r[0], r[1], r[2] - r[0], r[3] - r[1]), "wheel"
+    return None, None, None
+
+
+class LongShot(object):
+    """滚动长截图：回车一下，自己从顶部滚到底，再把每屏拼成一张长图。
+
+    跟手机长截图一个思路——只让「应用自己的滚动条」动，不去模拟鼠标键盘：
+        * 滚动 = 向带 WS_VSCROLL 的控件发 WM_VSCROLL（等于拖它的滚动条）
+        * 抓帧 = BitBlt 那块控件区域
+        * 拼接 = 逐行指纹投票算位移，只贴新露出来的那几行
+    所以它能用在哪，取决于窗口有没有这个接口：记事本、资源管理器、各种
+    列表/日志窗口可以；Chromium 系（浏览器/WeGame/Electron）没有，会直接
+    说不支持，而不是硬滚。
+
+    它不碰 Win32：抓帧、滚动、提示条、按键全在 adapter 里，因此可以拿假
+    页面离线跑完整流程（--test-long）。
+
+    adapter 需要提供：
+        grab()          -> RGB Image / None
+        scroll(d, n)    -> 发 n 条滚动消息（+1 向下）
+        start position  -> 用户当前视口，不跳顶/底
+        status(text)    -> 更新提示条
+        poll()          -> None / 'enter' / 'esc'
+        sleep(sec)
+    """
+
+    def __init__(self, ad, w, h, exact=False, direction=0, auto_save=False):
+        self.ad = ad
+        self.w, self.h = w, h
+        # exact=True：这块矩形是用户自己框的，框里不再去猜固定栏。
+        # 由用户框出来的边界，比任何启发式都可靠；猜只用于「用户直接
+        # 接受了预填框」的路径。
+        self.exact = exact
+        # direction：工具条点了 ↓/↑ 就直接开滚，不再等方向键。
+        # auto_save：滚完立刻出图保存，不再等第二次回车（方案 B）。
+        self.start_dir = direction
+        self.auto_save = auto_save
+        self.anchor = None        # 第一帧整图（拼装的锚点）
+        self.parts = []           # 页序条带：向下追加，向上前插
+        self.dir = 0              # +1 向下，-1 向上
+        # 输出范围与识别范围分离：输出绝不能因识别算法而切断正文；
+        # 识别则只看真正滚动的栏目，避开静态导航/预览面板。
+        self.x0, self.x1 = 0, w   # 最终长图的横向输出范围
+        self.mx0, self.mx1 = 0, w # 行指纹、位移复核、固定栏检测范围
+        self.pane_tries = 0
+        self.st = 0               # 顶部固定栏高度
+        self.sb = 0               # 底部固定栏高度
+        self.fixed_locked = False
+        self.base_img = None
+        self.base_sig = None
+        self.px_per_notch = 90.0  # 一格滚轮推多少像素（自动校准）
+        self.calibrated = False
+        self.sent = 0             # 本步已发格数，用于校准
+        self.short_steps = 0      # 连续「短步」次数
+        self.gaps = 0             # 接不上的次数
+        self.reason = ""
+        self.limit = False
+        self.total = 0
+        self.mode = "pick"
+        self.max_rows = min(12000, max(1500, 24000000 // max(1, w)))
+        self.coarse_tries = 0
+        self._flip_tried = False  # 起手就到边时，是否已经换过方向
+        self.keep_limit = 240.0   # 滚完之后等 Enter/Esc 的最长时间
+        self.step_ratio = 0.28    # 每段只走视口的 28%（留足重叠，也更慢更稳）
+        self.step_gap = 0.35      # 每拼一段歇 0.35s，避免「一路狂滚」看不清
+        self._t0 = 0.0
+        self._last_status = 0.0
+        self._last_text = ""
+        self._commit_at = 0.0
+
+    # -------------------------------------------------- 小工具
+    def _sig(self, img):
+        return _row_sigs(img, self.mx0 + 4,
+                         max(self.mx0 + 84, self.mx1 - 26))
+
+    def _find_pane(self, a, b):
+        """找出两帧之间真正在滚动的那一栏，仅供识别使用。
+
+        窗口不是一整块：左边是静态导航、中间内容才滚动。整窗行
+        指纹会对不上，所以必须圈出活动区。自绘窗口的输出右边界仍保留到
+        窗口边缘：文字稀疏时活动区右界可能偏小，绝不能据此切断正文。
+        """
+        w = self.w
+        try:
+            col = ImageChops.difference(a, b).convert("L").resize(
+                (w, 1), _BOX)
+            vals = col.tobytes()
+        except Exception:
+            return
+        thr = 6                      # 该列平均差异超过 ~2.3% 才算在动
+        runs, start, gap = [], None, 0
+        for x, v in enumerate(vals):
+            if v > thr:
+                if start is None:
+                    start = x
+                gap = 0
+            elif start is not None:
+                gap += 1
+                if gap > 16:         # 容忍栏内少量静态列（空白、分隔线）
+                    runs.append((start, x - gap))
+                    start = None
+        if start is not None:
+            runs.append((start, w - 1))
+        if not runs:
+            return
+        x0, x1 = max(runs, key=lambda r: r[1] - r[0])
+        if (x1 - x0) < max(140, int(w * 0.18)) or (x1 - x0) >= int(w * 0.95):
+            return                   # 太窄不可信 / 几乎整窗，就按整窗处理
+        self.mx0, self.mx1 = max(0, x0 - 2), min(w, x1 + 3)
+        if getattr(self.ad, "kind", "") == "wheel":
+            # 左侧静态导航可以排除，但活动区往往从「第一个文字像素」才
+            # 开始，需多留 24px 正文边距；右侧一律保留到窗口边缘。
+            self.x0, self.x1 = max(0, self.mx0 - 24), w
+        else:
+            # 原生多栏控件沿用旧行为：识别与输出都限定在滚动栏内。
+            self.x0, self.x1 = self.mx0, self.mx1
+        self.base_sig = self._sig(self.base_img)
+        log("long measure pane x=%d..%d output=%d..%d (w=%d)"
+            % (self.mx0, self.mx1, self.x0, self.x1, w))
+
+    def _ndiff(self, sa, sb):
+        n = 0
+        for x, y in zip(sa, sb):
+            if x != y:
+                n += 1
+                if n > 2:
+                    break
+        return n
+
+    def _say(self, key, force=False, **kw):
+        now = time.time()
+        if not force and now - self._last_status < 0.2:
+            return
+        try:
+            text = T(key, **kw)
+        except Exception:
+            text = T(key)
+        if text == self._last_text and not force:
+            return
+        self._last_status = now
+        self._last_text = text
+        try:
+            self.ad.status(text)
+        except Exception:
+            pass
+
+    def _grab(self):
+        try:
+            return self.ad.grab()
+        except Exception:
+            log("long grab error:\n" + traceback.format_exc())
+            return None
+
+    # -------------------------------------------------- 主流程
+    def run(self):
+        self._t0 = self._commit_at = time.time()
+        log("long shot start w=%d h=%d (waiting for direction)" % (self.w, self.h))
+
+        # 空格只是进入待命：弹提示条，绝不自动滚。方向由用户按 ↓/↑ 决定。
+        # 工具条进来时方向已经定了（start_dir），直接开滚。
+        self.mode = "pick"
+        direction = self.start_dir
+        if direction:
+            log("long direction preset: %s" % direction)
+        else:
+            self._say("long_pick", force=True)
+            while True:
+                if time.time() - self._t0 > 60:      # 待命一分钟后没人操作就退出
+                    self.reason = "timeout"
+                    return None
+                ev = self.ad.poll()
+                if ev == "esc":
+                    self.reason = "esc"
+                    return None
+                if ev in ("down", "up"):
+                    direction = 1 if ev == "down" else -1
+                    break
+                # 待命期间不抓帧：没在滚的时候截屏纯属浪费 CPU
+                self.ad.sleep(0.02)
+            log("long direction chosen: %s" % direction)
+
+        # 从用户当前看到的位置开始：不跳顶也不跳底。
+        # 若画面还在动（平滑滚动有惯性），等它停稳再取第一帧，
+        # 否则第一帧取在半路上，第一次比对就会算出一个「跨了整屏」的位移
+        first = self._grab()
+        for _ in range(25):
+            self.ad.sleep(0.06)
+            nxt = self._grab()
+            if nxt is None:
+                continue
+            if first is not None and ImageChops.difference(first, nxt).getbbox() is None:
+                first = nxt
+                break
+            first = nxt
+        if first is None:
+            self.reason = "noframe"
+            return None
+        self.anchor = first
+        self.base_img = first
+        self.base_sig = self._sig(first)
+        self.total = self.h
+        self._t0 = self._commit_at = time.time()
+
+        self.auto(direction)
+        if self.reason == "esc":
+            return None
+        if not self.parts and self.reason == "edge" and not self._flip_tried:
+            # 一段都没拼上就到边：最常见的原因是「上一次长截图把页面停在了
+            # 这一头」，用户紧接着又从同一头进来。此时直接换方向再试一次，
+            # 比让他 Esc 退出、重新框选、再按另一个方向省事得多。
+            other = -direction
+            self._flip_tried = True
+            self.reason = ""
+            log("long edge at start, flip to dir=%s" % other)
+            self._say("long_flip_down" if other > 0 else "long_flip_up",
+                      force=True)
+            self.ad.sleep(0.7)   # 让「已到顶，改为向下」先露一下脸
+            self.auto(other)
+            if self.reason == "esc":
+                return None
+            if not self.parts and self.reason == "edge":
+                # 两个方向都一步不动：这不是「到顶/到底」，是窗口根本不响应
+                self.reason = "noscroll"
+                log("long no movement in both directions")
+        if not self.parts:
+            # 一段都没拼上：也别让用户白跑——首帧总是有的，交给确认态，
+            # 用户可保存当前这一屏或 Esc 放弃，并说明为什么没拼出长图
+            if self.reason == "edge":
+                self._say("long_edge_up" if direction < 0 else "long_edge_down",
+                          force=True)
+            else:
+                self._say("long_noscroll", force=True)
+            log("long no parts, offering single frame (reason=%s gaps=%d)"
+                % (self.reason, self.gaps))
+        self.mode = "confirm"
+        if self.auto_save:
+            # 方案 B：滚完直接出图并保存，不再等第二次回车。
+            # 滚动中按 Esc 仍可放弃，按 Enter 则是「停在这里并保存」。
+            out = self.build()
+            log("long shot end reason=%s parts=%d total=%d gaps=%d dir=%s auto=1"
+                % (self.reason or "edge", len(self.parts), self.total,
+                   self.gaps, self.dir))
+            return out
+        while True:
+            if time.time() - self._t0 > self.keep_limit:
+                self.reason = "timeout"
+                break
+            ev = self.ad.poll()
+            if ev == "esc":
+                self.reason = "esc"
+                return None
+            if ev == "enter":
+                break
+            # 等按键时不去抓帧：没在滚的时候截屏纯属浪费 CPU
+            self.ad.sleep(0.02)
+        out = self.build()
+        log("long shot end reason=%s parts=%d total=%d gaps=%d dir=%s"
+            % (self.reason or "enter", len(self.parts), self.total,
+               self.gaps, self.dir))
+        return out
+
+    def auto(self, d):
+        """自动滚：一直滚到页面到底/到顶，或者用户按停。"""
+        self.mode = "auto"
+        self._commit_at = time.time()     # 卡死判据从现在开始算
+        if not self.parts:
+            self.dir = d
+        self._say("long_auto" if d > 0 else "long_auto_up", force=True,
+                  h=self.total, n=len(self.parts) + 1)
+        log("long auto start dir=%s target=%d" % (d, self._plan()))
+
+        stuck = 0
+        bad = 0
+        steps = 0
+        stop = None
+        while True:
+            if stop:
+                break
+            steps += 1
+            if steps > 300 or time.time() - self._t0 > 120:
+                # 保险丝：绝不允许无限转下去（真机上用户会先按 Esc）
+                self.reason = "end"
+                break
+            ev = self.ad.poll()
+            if ev in ("esc", "enter"):
+                stop = ev
+                break
+            if time.time() - self._t0 > 600:
+                self.reason = "timeout"
+                break
+            if self.total >= self.max_rows:
+                self.limit = True
+                break
+            # 六秒一条都没拼上：页面在动（视频/动画）但滚不动，或者卡住了。
+            # 再等下去只会让用户对着提示条干瞪眼，按结束处理。
+            if time.time() - self._commit_at > 6.0:
+                self.reason = "end"
+                break
+            ok = getattr(self.ad, "ok", None)
+            if ok is not None and not ok():
+                self.reason = "focus"
+                break
+
+            n = self._plan()
+            self.sent = n
+            self.ad.scroll(d, n)
+            # 每段之间歇一下：一是让用户看清进度、不再「一路狂滚」，
+            # 二是给平滑滚动一点收尾时间，拼缝更准。
+            if self.step_gap > 0:
+                self.ad.sleep(self.step_gap)
+            cur, sig, ev2 = self._settle()
+            # 滚动中按方向键不该打断当前这一程（方向在启动前就定了）；
+            # 只有明确停止/完成键才收尾。
+            if ev2 in ("esc", "enter") and not stop:
+                stop = ev2
+            if cur is None:
+                self.ad.sleep(0.05)
+                continue
+
+            shift, sig = self._measure(cur, sig, d)
+            if shift:
+                stuck = bad = 0
+                if not self._commit(cur, sig, shift, d):
+                    break
+                if self.reason == "coarse":
+                    # 一步跨了整屏。首步常因页面惯性/步长未校准而偏大，
+                    # 多给几次机会（每次已把基准挪到当前帧、步长调小），
+                    # 连续几次都这样才认定这个窗口真的没法拼。
+                    if not self.parts and self.coarse_tries < 3:
+                        self.coarse_tries += 1
+                        self.reason = ""
+                        self.calibrated = False   # 重新标定步长
+                        log("long coarse retry %d" % self.coarse_tries)
+                        continue
+                    break
+                self._say("long_auto" if d > 0 else "long_auto_up",
+                          h=self.total, n=len(self.parts) + 1)
+            else:
+                self.sent = 0
+                if self._ndiff(self.base_sig, sig) <= 2:
+                    # 画面一点没动：多半是已经滚到这一头（到顶/到底），
+                    # 也可能控件不响应。记下来，收尾时给明确提示。
+                    stuck += 1
+                    if stuck >= 2:
+                        self.reason = "edge"
+                        break
+                else:
+                    # 变了却量不出位移：动画没停 / 一步跨了整屏 / 多栏还在找 pane。
+                    # 起步阶段这几帧最脆弱（还在标定步长、圈滚动栏），绝不能
+                    # 两下就判死刑——重置基准帧继续试，给足宽限。
+                    bad += 1
+                    # 前两次保留基准帧：动画中途或页面到头前的那一小段
+                    # 常常「变了却量不出」，一旦立刻换基准，这一步新露出
+                    # 的内容就永久丢失，收尾补量也救不回来（表现为长图顶
+                    # 端少一屏）。第三次仍量不出才换基准并记一次缺口。
+                    if bad >= 3:
+                        self.base_img, self.base_sig = cur, sig
+                        self.gaps += 1
+                        bad = 0
+                        self.calibrated = False              # 重新标定步长
+                        self._say("long_slow", h=self.total, force=True)
+                        log("long unmeasurable, reset base (steps=%d)" % steps)
+            if stop:
+                break
+        # 收尾：最后那次滚动可能还在动画中，再等一帧把尾巴接上，别丢内容
+        if self.reason in ("end", "focus") or stop in ("enter", "esc"):
+            cur, sig, _ = self._settle()
+            if cur is not None:
+                shift, sig = self._measure(cur, sig, d)
+                if shift:
+                    self._commit(cur, sig, shift, d)
+        self.mode = "confirm"
+        if stop == "esc":
+            self.reason = "esc_auto"
+        if not self.parts:
+            if self.reason == "edge":
+                self._say("long_edge_up" if d < 0 else "long_edge_down",
+                          force=True)
+            else:
+                self._say("long_toocoarse" if self.gaps else "long_noscroll",
+                          force=True)
+        elif self.reason == "end":
+            self._say("long_end" if d > 0 else "long_end_up", force=True,
+                      h=self.total)
+        else:
+            self._say("long_stopped", force=True, h=self.total)
+        log("long auto stop reason=%s stop=%s parts=%d total=%d gaps=%d px/notch=%.1f"
+            % (self.reason, stop, len(self.parts), self.total, self.gaps,
+               self.px_per_notch))
+
+    def _plan(self):
+        """这一步发多少条滚动消息：第一条只发 1，先量出这控件一行走多远。"""
+        if not self.calibrated:
+            return 1
+        ch = max(160, self.h - self.st - self.sb)
+        # 每段只走视口的一小部分：浏览器是平滑滚动，一次发多了会连带滑过头，
+        # 一过头就整屏没重叠；走小一点既留足重叠，节奏也更慢、看得清。
+        target = int(ch * self.step_ratio)
+        n = int(round(target / max(4.0, self.px_per_notch)))
+        return max(1, min(3 if getattr(self.ad, "kind", "") == "wheel" else 24, n))
+
+    def _settle(self):
+        """滚动后等画面停下来再量位移。
+
+        Chromium 是平滑滚动（一格也要滑 150~250ms），发完立刻抓会量到半路
+        的位移，拼出来就少一块。这里连抓两帧一样才算停。
+        """
+        t0 = time.time()
+        prev = None
+        last = last_sig = None
+        stable = 0
+        ev = None
+        while time.time() - t0 < 1.0:
+            self.ad.sleep(0.012)
+            if ev is None:
+                ev = self.ad.poll()
+            cur = self._grab()
+            if cur is None:
+                continue
+            sig = self._sig(cur)
+            if prev is not None and self._ndiff(sig, prev) <= 2:
+                stable += 1
+            else:
+                stable = 0
+            prev = sig
+            last, last_sig = cur, sig
+            if stable >= 3 and time.time() - t0 >= 0.16:
+                break
+            if ev:
+                break
+        return last, last_sig, ev
+
+    def _fixed_probe(self, cur):
+        """首段拼接前预估固定栏，只用于本次位移识别。
+
+        旧流程要等第一段拼成功后才识别固定栏，但聊天类应用的底部输入框
+        又会让第一段的正确位移复核失败，形成死锁。这里先临时排除固定栏；
+        真正拼接时 _commit 会再测一次、锁定并只调整一次总高度。
+        """
+        if self.fixed_locked:
+            return self.st, self.sb
+        if self.exact:
+            # 用户亲手框的边界就是最终边界：框内不再裁任何东西
+            return 0, 0
+        sb = static_bottom(self.base_img, cur,
+                           min(260, int(self.h * 0.36)),
+                           x0=self.mx0, x1=self.mx1)
+        st = static_top(self.base_img, cur,
+                        min(int(self.h * 0.30), 260),
+                        x0=self.mx0, x1=self.mx1)
+        sb = sb if sb >= 12 else 0
+        st = st if st >= 12 else 0
+        if st + sb > self.h - 120:
+            return 0, 0
+        return st, sb
+
+    def _measure(self, cur, sig, d):
+        """当前帧相对基准帧滚了多少像素（永远返回正数），附带给到用的指纹。"""
+        # 画面一点没变就别去投票：整屏都一样时，哈希投票会给「重复内容」
+        # 投出一堆假位移，静止页面也会被拼进一堆重复条带。
+        if self._ndiff(self.base_sig, sig) <= 2:
+            return 0, sig
+        # 自绘多栏窗口先圈识别区再量，不能等整窗「碰巧成功」——静态导航
+        # 占比变化时，整窗匹配会时好时坏，重置基准后还会丢掉中间内容。
+        if (getattr(self.ad, "kind", "") == "wheel" and not self.parts
+                and self.pane_tries == 0):
+            self.pane_tries = 1
+            self._find_pane(self.base_img, cur)
+            sig = self._sig(cur)
+        st, sb = self._fixed_probe(cur)
+        sh = self._find_shift(cur, sig, d, st, sb)
+        ch = self.h - st - sb
+        if ((not sh or sh >= ch - 6) and self.pane_tries < 2
+                and not self.parts):
+            # 整行怎么都对不上，可能是「多栏窗口只滚了其中一栏」：
+            # 圈出真正在动的那一栏，用它重新量一次。识别范围改变并不意味着
+            # 输出也要裁成同样宽度，尤其是自绘窗口右侧的稀疏正文。
+            self.pane_tries += 1
+            old = (self.x0, self.x1, self.mx0, self.mx1)
+            old_sig = self.base_sig
+            self._find_pane(self.base_img, cur)
+            if (self.mx0, self.mx1) != old[2:]:
+                sig2 = self._sig(cur)
+                st2, sb2 = self._fixed_probe(cur)
+                sh2 = self._find_shift(cur, sig2, d, st2, sb2)
+                if sh2:
+                    log("long measured after pane shift=%d fixed=%d/%d"
+                        % (sh2, st2, sb2))
+                    return sh2, sig2
+                self.x0, self.x1, self.mx0, self.mx1 = old
+                self.base_sig = old_sig
+        return sh, sig
+
+    def _find_shift(self, cur, sig, d, st=None, sb=None):
+        if st is None:
+            st = self.st
+        if sb is None:
+            sb = self.sb
+        rx0 = self.mx0 + 4
+        rx1 = max(self.mx0 + 84, self.mx1 - 26)
+        if d > 0:
+            sh = find_scroll_shift(self.base_sig, sig, bottom=sb)
+            if sh:
+                sh = refine_shift(self.base_img, cur, sh, sb, st, rx0, rx1)
+            return sh
+        # 向上滚：内容整体下移，把两帧对调才是「正向位移」
+        sh = find_scroll_shift(sig, self.base_sig, bottom=sb)
+        if sh:
+            sh = refine_shift(cur, self.base_img, sh, sb, st, rx0, rx1)
+        return sh
+
+    def _align_top(self, base_sig, cur_sig, shift):
+        """向上拼接时求顶部固定栏高度：使 cur[st+shift:] 与 base[st:] 对齐。
+
+        比「哪几行没动」更可靠——工具栏里会动的小图标、内容本身高度重复
+        （每行只差一个行号）都会让灰度/哈希判据失灵，但对齐关系不会变：
+        滚动 shift 行后，原来的第 st 行正好落到 cur 的第 st+shift 行。
+        """
+        h = len(cur_sig)
+        max_st = min(240, shift - 1, h - shift - 140)
+        best, best_ok = 0, -1
+        for s in range(0, max_st + 1):
+            ok = 0
+            for k in range(96):
+                y = s + shift + k
+                if y >= h:
+                    break
+                if cur_sig[y] == base_sig[s + k]:
+                    ok += 1
+            if ok > best_ok:
+                best_ok, best = ok, s
+            if best_ok >= 94:
+                break
+        return best if best_ok >= 88 else 0
+
+    def _commit(self, cur, sig, shift, d):
+        """把新露出来的 shift 行贴上去。返回 False 表示该收工了。"""
+        ch = self.h - self.st - self.sb
+        if ch < 60:
+            ch = self.h
+        if shift >= ch - 6:
+            # 一步跨了整屏，重叠没了，中间那段找不回来：记账，从这儿续。
+            # 同时把「一格多少像素」往下修，下一步就不会再冲过头
+            self.gaps += 1
+            self.sent = 0
+            self.px_per_notch = max(4.0, self.px_per_notch * 0.7)
+            self.base_img, self.base_sig = cur, sig
+            self._say("long_slow", h=self.total, force=True)
+            if not self.parts:
+                self.reason = "coarse"
+            log("long gap shift=%d ch=%d" % (shift, ch))
+            return True
+        if (not self.exact) and not self.fixed_locked and shift >= 12:
+            # 先用常规判据（灰度/哈希）；它判不出来时，向上再用「对齐关系」
+            # 兜底解一次。仅在常规判据失效时启用，避免改动既有稳定行为。
+            self.st, self.sb = self._fixed_probe(cur)
+            if self.st < 12 and d < 0:
+                try:
+                    st_align = self._align_top(self.base_sig, sig, shift)
+                except Exception:
+                    st_align = 0
+                if st_align >= 12:
+                    self.st = st_align
+                    log("long fixed top by align=%d" % st_align)
+            if self.st + self.sb > self.h - 120:
+                self.st = self.sb = 0
+            self.fixed_locked = True
+            # 首帧能用的只有中间正文，固定栏不算进总高度
+            self.total = max(1, self.total - self.st - self.sb)
+            log("long fixed bars top=%d bottom=%d" % (self.st, self.sb))
+        if (not self.exact) and d > 0 and self.st < 12 and shift >= 12 and len(self.parts) <= 3:
+            # 向下拼接的条带用不到 st，只有「首帧顶部」需要它；首次没测准
+            # 就在后续帧再补一次，避免长图最上面顶着浏览器工具栏。
+            try:
+                st2 = static_top(self.base_img, cur,
+                                 min(int(self.h * 0.30), 260),
+                                 x0=self.mx0, x1=self.mx1)
+            except Exception:
+                st2 = 0
+            if st2 >= 12:
+                self.st = st2
+                self.total = max(1, self.total - st2)
+                log("long fixed top late=%d" % st2)
+        if d > 0:
+            strip = cur.crop((self.x0, self.h - self.sb - shift,
+                              self.x1, self.h - self.sb))
+            self.parts.append(strip)
+        else:
+            strip = cur.crop((self.x0, self.st, self.x1, self.st + shift))
+            self.parts.insert(0, strip)
+        self.total += strip.height
+        if self.sent:
+            # 页面到底/到顶那一下，实际位移会小于我们发的格数（滚动被夹住），
+            # 这种「残步」不能拿来校准，否则一格滚多少会被越算越小
+            want = self.sent * self.px_per_notch
+            inst = max(4.0, min(600.0, shift / float(self.sent)))
+            if not self.calibrated:
+                self.px_per_notch = inst
+                self.calibrated = True
+            elif inst < self.px_per_notch * 0.85:
+                # 有些窗口每次最多滚固定距离（发的格数被吃掉），要往小修正。
+                # 但页面到头那一下也是「短步」，所以连续两次才算数。
+                self.short_steps += 1
+                if self.short_steps >= 2 and shift >= 0.25 * want:
+                    self.px_per_notch = inst
+                    self.short_steps = 0
+            else:
+                self.short_steps = 0
+                if inst > self.px_per_notch:
+                    self.px_per_notch = min(
+                        600.0, 0.5 * self.px_per_notch + 0.5 * inst)
+            self.sent = 0
+        self.base_img, self.base_sig = cur, sig
+        self._commit_at = time.time()
+        if self.mode != "auto":
+            self._say("long_tip", h=self.total, d=shift)
+        log("long +%d px total=%d" % (shift, self.total))
+        if self.total >= self.max_rows:
+            self.limit = True
+            return False
+        return True
+
+    def build(self):
+        """按页序拼成一张图：正文 + 底部固定栏。"""
+        if self.anchor is None:
+            return None
+        st = max(0, min(self.st, self.h - 60))
+        sb = max(0, min(self.sb, self.h - st - 60))
+        body = self.anchor.crop((self.x0, st, self.x1, self.h - sb))
+        parts = [p for p in self.parts if p.height > 0]
+        rows = ([body] + parts) if self.dir >= 0 else (parts + [body])
+        if sb:
+            rows.append(self.anchor.crop((self.x0, self.h - sb,
+                                          self.x1, self.h)))
+        rows = [r for r in rows if r.height > 0]
+        total_h = sum(r.height for r in rows)
+        out = Image.new("RGB", (self.x1 - self.x0, max(1, total_h)))
+        y = 0
+        for r in rows:
+            out.paste(r, (0, y))
+            y += r.height
+        out = out.crop((0, 0, self.x1 - self.x0, max(1, y)))
+        # 拼接缝上偶尔会夹进一整行「窗口边框/黑边」：整行又暗又平，且只占
+        # 一行。它没有任何正文信息，直接用上一行覆盖掉，避免长图每隔一段
+        # 出现一条黑线（向下截图时最容易命中捕获区最底那行）。
+        try:
+            g = out.convert("L")
+            px = g.load()
+            ow, oh = out.size
+
+            def rowstat(yy):
+                vals = [px[xx, yy] for xx in range(0, ow, 9)]
+                return max(vals), max(vals) - min(vals), sum(vals) / len(vals)
+
+            for yy in range(oh - 1, 0, -1):
+                hi, spread, mean = rowstat(yy)
+                if mean < 90 and spread < 40:
+                    # 只处理「夹在正文里的单行黑边」：上下都得是亮的正文，
+                    # 整块深色区域（标题栏、状态栏）一律不动
+                    if (rowstat(yy - 1)[2] > 150
+                            and (yy + 1 >= oh or rowstat(yy + 1)[2] > 150)):
+                        out.paste(out.crop((0, yy - 1, ow, yy)), (0, yy))
+        except Exception:
+            pass
+        return out
+
+
+class _LongAdapter(object):
+    """LongShot 的 Win32 适配层：抓帧、让控件自己滚、画提示条、读按键。
+
+    滚动只发 WM_VSCROLL —— 这是 Windows 给滚动控件规定的标准接口，效果等于
+    拖它自己的滚动条，和手机长截图「让系统滚动视图翻页」是同一个思路。全程
+    不发模拟的鼠标/键盘输入，所以：
+      * 反作弊看不到任何「外部输入」，不可能被当成外挂
+      * 不抢焦点、不挪光标、不影响你正在干的事
+    代价是只有自带滚动接口的窗口才能用。Chromium 系（浏览器 / WeGame /
+    Electron）没有这个接口，会明确提示不支持，而不是硬滚。
+    """
+
+    def __init__(self, app, rect, target, frame, side, ox, oy,
+                 kind="vscroll", anchor=None):
+        self.app = app
+        self.rect = rect
+        self.kind = kind
+        self.target = target
+        # 滚轮是发给「光标下那个窗口」的，落点选错栏就会一格都不动。
+        # 优先用用户按下空格时的位置（他正指着要截的那一栏），没有才退回框中心。
+        if anchor and (rect[0] <= anchor[0] < rect[0] + rect[2]
+                       and rect[1] <= anchor[1] < rect[1] + rect[3]):
+            self.cx, self.cy = anchor
+        else:
+            self.cx = rect[0] + rect[2] // 2
+            self.cy = rect[1] + rect[3] // 2
+        self.frame = frame
+        self.side = side
+        self.ox, self.oy = ox, oy
+        self._prev = {}
+        self._edge_at = {}
+        self._finish = False
+        self.gate = None
+        self.black = False
+        self._first = True
+        self.hook = KeyHook()
+        self.hook.install()
+
+    def close(self):
+        """长截图结束：务必卸载钩子，否则全局键盘会被一直拦截。"""
+        self.hook.uninstall()
+
+    # -------------------------------------------------- 抓帧
+    def grab(self):
+        x, y, w, h = self.rect
+        gx, gy, gw, gh = self.ox, self.oy, w, h
+        vx, vy = self.app.vx, self.app.vy
+        vw, vh = self.app.vw, self.app.vh
+        if gx < vx:
+            gw -= (vx - gx)
+            gx = vx
+        if gy < vy:
+            gh -= (vy - gy)
+            gy = vy
+        if gx + gw > vx + vw:
+            gw = vx + vw - gx
+        if gy + gh > vy + vh:
+            gh = vy + vh - gy
+        if gw < 32 or gh < 32:
+            return None
+        cur = grab_rect_gdi(gx, gy, gw, gh)
+        if cur is None:
+            try:
+                shot = ImageGrab.grab(all_screens=True).convert("RGB")
+                cur = shot.crop((gx, gy, gx + gw, gy + gh))
+            except Exception:
+                return None
+        if (gw, gh) != (w, h):
+            # 有一部分在屏幕外：补齐成原尺寸，后续坐标才对得上
+            pad = Image.new("RGB", (w, h), (0, 0, 0))
+            pad.paste(cur, (gx - self.ox, gy - self.oy))
+            cur = pad
+        if self._first:
+            self._first = False
+            try:
+                lo, hi = cur.convert("L").getextrema()
+                self.black = hi <= 6
+            except Exception:
+                pass
+        return cur
+
+    # -------------------------------------------------- 滚动
+    def scroll(self, d, n):
+        """滚 n 个单位：vscroll 通道一条 = 一行，wheel 通道一格 = 约 3 行。"""
+        if self.kind == "wheel":
+            self._wheel(d, n)
+            return
+        vk = SB_LINEDOWN if d > 0 else SB_LINEUP
+        res = ctypes.c_size_t(0)
+        for _ in range(max(1, n)):
+            try:
+                user32.SendMessageTimeoutW(self.target, WM_VSCROLL, vk, 0,
+                                           SMTO_ABORTIFHUNG, 80,
+                                           ctypes.byref(res))
+            except Exception:
+                break
+
+    def _wheel(self, d, n):
+        """真实滚轮注入（Chromium/CEF 只认这个）。
+
+        一次塞太多格会被应用合并掉，所以按 ≤3 格分批发；光标先挪到窗口中间
+        （滚轮是发给光标下的窗口的），滚完放回原处，不干扰用户手上的鼠标。
+        """
+        pt = POINT()
+        try:
+            user32.GetCursorPos(ctypes.byref(pt))
+        except Exception:
+            pt.x = pt.y = 0
+        try:
+            user32.SetCursorPos(self.cx, self.cy)
+        except Exception:
+            pass
+        unit = -120 if d > 0 else 120
+        left = max(1, n)
+        while left > 0:
+            k = min(left, 3)
+            try:
+                user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0,
+                                   (unit * k) & 0xFFFFFFFF, 0)
+            except Exception:
+                break
+            left -= k
+            if left:
+                time.sleep(0.02)
+        try:
+            user32.SetCursorPos(pt.x, pt.y)
+        except Exception:
+            pass
+
+    # -------------------------------------------------- 提示条
+    def status(self, text):
+        self.app._update_long_frame(self.frame, self.rect, text, self.side)
+
+    # -------------------------------------------------- 按键
+    def _edge(self, vk, now, gap=0.32):
+        # 键盘事件已被钩子吞掉，GetAsyncKeyState 读不到可靠状态，
+        # 改从钩子记录的按下事件里消费。
+        if not self.hook.take(vk):
+            return False
+        if now - self._edge_at.get(vk, 0.0) <= gap:
+            return False
+        self._edge_at[vk] = now
+        return True
+
+    def _pump(self):
+        msg = MSG()
+        while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+            if not msg.hwnd:
+                if msg.message == WM_HOTKEY:
+                    if int(msg.wParam) == 1:
+                        if self.gate is None or self.gate():
+                            self._finish = True
+                    else:
+                        self.app._on_hotkey(int(msg.wParam))
+                continue
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    def poll(self):
+        self._pump()
+        now = time.time()
+        if self._finish:
+            self._finish = False
+            if self.gate is None or self.gate():
+                return "enter"
+
+        # Enter/Esc 点按即生效，无任何保护延迟——用户要的是完全即时的响应。
+        # _edge 自带 0.32s 防重复：按住不放只报一次，松开再按才算下一次。
+        if self._edge(VK_ESCAPE, now):
+            return "esc"
+        if self._edge(VK_RETURN, now):
+            return "enter"
+
+        # 方向由用户按的键决定：↓/PgDn 向下，↑/PgUp 向上。
+        # 边沿触发（按一下算一次），避免按住不放时重复启动。
+        for ev, keys in (("down", (VK_DOWN, VK_NEXT)),
+                         ("up", (VK_UP, VK_PRIOR))):
+            for vk in keys:
+                if self._edge(vk, now):
+                    return ev
+        return None
+
+    def sleep(self, sec):
+        time.sleep(sec)
+
+
+class SnipApp(object):
+    CLS = "SnipToolWindowClass"
+    CLS_DLG = "SnipToolSettingsClass"
+    WND_TITLE = "SnipTool"
+    WND_TRAY = "SnipToolTray"
+    WND_OVERLAY = "SnipToolOverlay"
+
+    def __init__(self):
+        self.hwnd = None
+        self.toast_hwnd = None
+        self.toast_deadline = 0.0
+        self.tray_hwnd = None
+        self.tray_added = False
+        self.nid = None
+        self.hicon = None
+        self.cls_registered = False
+        self.hotkey_snip = None
+        self.hotkey_quit = None
+
+        self.cfg = load_config()
+        self.save_dir = self.cfg["save_dir"]
+        self.hotkey_mods = self.cfg["hotkey_mods"]
+        self.hotkey_vk = self.cfg["hotkey_vk"]
+        # 长截图还在打磨，允许用户在设置里整个关掉：关了之后工具条只剩
+        # 复制/保存，空格和方向键也不再进入长截图，避免踩到边界问题。
+        self.long_enabled = self.cfg.get("long_enabled", True)
+        self.diag_verbose = bool(self.cfg.get("diag_verbose"))
+        self._diag_busy = False
+
+        self.hdc_screen = None
+        self.hcursor = None
+        self.hfont = None
+        self.dlg_hwnd = None
+        self.dlg_ctls = {}
+        self.capturing = False
+        self.pending_mods = 0
+        self.pending_vk = 0
+        self.wndproc = WNDPROC(self._handle)
+
+        self.full = None
+        self.dark = None
+        self.start_pt = None
+        self.cur_pt = None
+        self.dragging = False
+        self.need_render = False
+        self.last_render = 0.0
+        self.action = None
+        self.vx = self.vy = 0
+        self.vw = self.vh = 0
+
+        self.hover = None            # (hwnd, rect, title, cls)
+        self.hover_rect = None       # 屏幕坐标 (x1, y1, x2, y2)
+        self.press_pt = None
+        self.drag_mode = False
+        self.hint_note = None
+        self.hint_note_until = 0.0
+        self.long_job = None
+        self.long_frame_hwnd = None
+        # 长截图待确认框：屏幕坐标 (x, y, w, h)；pending 里存滚动目标。
+        # 用户拖过框就置 long_edited，表示「框由人来定」，框内不再自动找固定栏。
+        self.long_rect = None
+        self.long_pending = None
+        self.long_edited = False
+        self.long_prefill = None
+
+        self._dib_size = None
+        self._dib_bmp = None
+        self._dib_dc = None
+        self._dib_bits = None
+        self._dib_old = None
+
+    @property
+    def hotkey_label(self):
+        return hotkey_label(self.hotkey_mods, self.hotkey_vk)
+
+    # ------------------------------------------------------------ 初始化
+    def setup(self):
+        hinst = kernel32.GetModuleHandleW(None)
+        specs = ((self.CLS, None), (self.CLS_DLG, wintypes.HBRUSH(COLOR_BTNFACE + 1)))
+        for cls_name, bg in specs:
+            wc = WNDCLASSEX()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEX)
+            wc.style = 0
+            wc.lpfnWndProc = self.wndproc
+            wc.hInstance = hinst
+            wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(IDC_ARROW))
+            wc.hbrBackground = bg
+            wc.lpszClassName = cls_name
+            if not user32.RegisterClassExW(ctypes.byref(wc)):
+                err = ctypes.get_last_error()
+                log("RegisterClassEx failed for %s: %s" % (cls_name, err))
+                raise OSError("RegisterClassEx failed %s" % err)
+        self.cls_registered = True
+
+        self.hcursor = user32.LoadCursorW(None, ctypes.c_void_p(IDC_CROSS))
+        self.hdc_screen = user32.GetDC(None)
+        self.hfont = gdi32.CreateFontW(
+            -15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+            0, 0, CLEARTYPE_QUALITY, 0, "Microsoft YaHei UI",
+        )
+        if not self.hfont:
+            self.hfont = gdi32.CreateFontW(
+                -15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI",
+            )
+        self._update_metrics()
+
+    def _update_metrics(self):
+        gsm = user32.GetSystemMetrics
+        self.vx = gsm(SM_XVIRTUALSCREEN)
+        self.vy = gsm(SM_YVIRTUALSCREEN)
+        self.vw = gsm(SM_CXVIRTUALSCREEN)
+        self.vh = gsm(SM_CYVIRTUALSCREEN)
+        if self.vw <= 0 or self.vh <= 0:
+            self.vx = self.vy = 0
+            self.vw = gsm(SM_CXSCREEN)
+            self.vh = gsm(SM_CYSCREEN)
+
+    def register_hotkeys(self):
+        """按配置注册快捷键；被占用时回退到内置组合。"""
+        mods, vk = self.hotkey_mods, self.hotkey_vk
+        if user32.RegisterHotKey(None, 1, mods | MOD_NOREPEAT, vk):
+            self.hotkey_snip = 1
+            log("hotkey registered: %s" % hotkey_label(mods, vk))
+        else:
+            log("hotkey busy: %s (err=%s)"
+                % (hotkey_label(mods, vk), ctypes.get_last_error()))
+            fallbacks = [
+                (MOD_CONTROL | MOD_ALT, VK_A),
+                (MOD_CONTROL | MOD_ALT, 0x53),
+                (MOD_CONTROL | MOD_SHIFT, VK_A),
+                (MOD_CONTROL | MOD_ALT, 0x58),
+            ]
+            for m, v in fallbacks:
+                if (m, v) == (mods, vk):
+                    continue
+                if user32.RegisterHotKey(None, 1, m | MOD_NOREPEAT, v):
+                    self.hotkey_snip = 1
+                    self.hotkey_mods, self.hotkey_vk = m, v
+                    log("fallback hotkey: %s" % hotkey_label(m, v))
+                    break
+        if user32.RegisterHotKey(
+                None, 2, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_Q):
+            self.hotkey_quit = 2
+
+    def _apply_hotkey(self, mods, vk):
+        """尝试切换到新热键，失败则恢复旧的。"""
+        old_mods, old_vk = self.hotkey_mods, self.hotkey_vk
+        if self.hotkey_snip:
+            user32.UnregisterHotKey(None, 1)
+            self.hotkey_snip = None
+        if user32.RegisterHotKey(None, 1, mods | MOD_NOREPEAT, vk):
+            self.hotkey_snip = 1
+            self.hotkey_mods, self.hotkey_vk = mods, vk
+            log("hotkey changed: %s" % hotkey_label(mods, vk))
+            return True
+        # 回滚
+        if user32.RegisterHotKey(None, 1, old_mods | MOD_NOREPEAT, old_vk):
+            self.hotkey_snip = 1
+        log("hotkey change failed: %s (err=%s)"
+            % (hotkey_label(mods, vk), ctypes.get_last_error()))
+        return False
+
+    # ------------------------------------------------------------ 窗口
+    def _create_window(self, w, h, x, y, ex_style, cursor,
+                       style=WS_POPUP, parent=None, title=None, cls=None):
+        if title is None:
+            title = self.WND_TITLE
+        hwnd = user32.CreateWindowExW(
+            ex_style, cls or self.CLS, title, style,
+            x, y, w, h, parent, None, kernel32.GetModuleHandleW(None), None,
+        )
+        if not hwnd:
+            log("CreateWindowEx failed: %s" % ctypes.get_last_error())
+        return hwnd
+
+    # ------------------------------------------------------------ 托盘图标
+    def _load_tray_icon(self):
+        large = wintypes.HICON()
+        small = wintypes.HICON()
+        sources = []
+        if FROZEN:
+            sources.append(sys.executable)
+        sources.append(r"C:\Windows\System32\SnippingTool.exe")
+        sources.append(r"C:\Windows\System32\imageres.dll")
+        for src in sources:
+            try:
+                n = shell32.ExtractIconExW(
+                    src, 0, ctypes.byref(large), ctypes.byref(small), 1
+                )
+            except Exception:
+                n = 0
+            if n and small.value:
+                return small
+            if n and large.value:
+                return large
+        return user32.LoadIconW(None, ctypes.c_void_p(IDI_ARROW))
+
+    def setup_tray(self):
+        self.hicon = self._load_tray_icon()
+        self.tray_hwnd = self._create_window(
+            0, 0, 0, 0, 0, None,
+            style=0, parent=wintypes.HWND(HWND_MESSAGE), title=self.WND_TRAY,
+        )
+        if not self.tray_hwnd:
+            log("tray window create failed")
+            return
+
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self.tray_hwnd
+        nid.uID = TRAY_ID
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = self.hicon
+        nid.szTip = T("tray_tip", hk=self.hotkey_label)
+        self.nid = nid
+        if shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self.nid)):
+            self.tray_added = True
+            log("tray icon added, tip=%s" % nid.szTip)
+        else:
+            log("Shell_NotifyIcon ADD failed: %s" % ctypes.get_last_error())
+
+    def _update_tray_tip(self):
+        if not self.tray_added or not self.nid:
+            return
+        self.nid.szTip = T("tray_tip", hk=self.hotkey_label)
+        self.nid.uFlags = NIF_TIP
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self.nid))
+
+    def _show_tray_menu(self):
+        menu = user32.CreatePopupMenu()
+        if not menu:
+            return
+        cmd = 0
+        try:
+            user32.AppendMenuW(menu, MF_STRING, CMD_SNIP,
+                               T("menu_snip", hk=self.hotkey_label))
+            user32.AppendMenuW(menu, MF_STRING, CMD_FOLDER, T("menu_folder"))
+            user32.AppendMenuW(menu, MF_STRING, CMD_SETTINGS, T("menu_settings"))
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(menu, MF_STRING, CMD_QUIT, T("menu_exit"))
+            user32.SetMenuDefaultItem(menu, CMD_SNIP, 0)
+
+            pt = POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetForegroundWindow(self.tray_hwnd)
+            cmd = user32.TrackPopupMenu(
+                menu, TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                pt.x, pt.y, 0, self.tray_hwnd, None,
+            )
+            user32.PostMessageW(self.tray_hwnd, 0, 0, 0)
+        finally:
+            user32.DestroyMenu(menu)
+
+        if cmd == CMD_SNIP:
+            self.start_capture()
+        elif cmd == CMD_FOLDER:
+            try:
+                os.makedirs(self.save_dir, exist_ok=True)
+                os.startfile(self.save_dir)
+            except Exception:
+                log(traceback.format_exc())
+        elif cmd == CMD_SETTINGS:
+            self.open_settings()
+        elif cmd == CMD_QUIT:
+            self.quit()
+
+    def _remove_tray(self):
+        if self.tray_added and self.nid:
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self.nid))
+            self.tray_added = False
+
+    # ------------------------------------------------------------ 设置窗口
+    def _mk_ctl(self, parent, cls, text, style, x, y, w, h, cid):
+        ctl = user32.CreateWindowExW(
+            0, cls, text, WS_CHILD | WS_VISIBLE | style,
+            x, y, w, h, parent, wintypes.HMENU(cid),
+            kernel32.GetModuleHandleW(None), None,
+        )
+        if ctl:
+            self.dlg_ctls[cid] = ctl
+            if self.hfont:
+                user32.SendMessageW(ctl, WM_SETFONT, wintypes.WPARAM(self.hfont), 1)
+        return ctl
+
+    def open_settings(self):
+        if self.dlg_hwnd and user32.IsWindow(self.dlg_hwnd):
+            user32.SetForegroundWindow(self.dlg_hwnd)
+            return
+
+        cw, ch = 480, 392
+        rect = wintypes.RECT(0, 0, cw, ch)
+        style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU
+        user32.AdjustWindowRect(ctypes.byref(rect), style, False)
+        ww = rect.right - rect.left
+        wh = rect.bottom - rect.top
+        x = max(0, (user32.GetSystemMetrics(SM_CXSCREEN) - ww) // 2)
+        y = max(0, (user32.GetSystemMetrics(SM_CYSCREEN) - wh) // 2)
+
+        self.capturing = False
+        self.pending_mods = self.hotkey_mods
+        self.pending_vk = self.hotkey_vk
+        self.dlg_ctls = {}
+
+        hwnd = self._create_window(
+            ww, wh, x, y, 0, None, style=style,
+            title=T("dlg_title") + " - " + T("app"), cls=self.CLS_DLG,
+        )
+        if not hwnd:
+            return
+        self.dlg_hwnd = hwnd
+
+        pad = 24
+        self._mk_ctl(hwnd, "STATIC", T("dlg_save_dir"), SS_LEFT,
+                     pad, 20, 340, 20, IDC_LBL_DIR)
+        self._mk_ctl(hwnd, "EDIT", self.save_dir,
+                     WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+                     pad, 44, 340, 26, IDC_PATH)
+        self._mk_ctl(hwnd, "BUTTON", T("dlg_browse"), BS_PUSHBUTTON | WS_TABSTOP,
+                     pad + 352, 44, 84, 26, IDC_BROWSE)
+
+        self._mk_ctl(hwnd, "STATIC", T("dlg_hotkey"), SS_LEFT,
+                     pad, 92, 340, 20, IDC_LBL_HK)
+        self._mk_ctl(hwnd, "BUTTON", hotkey_label(self.pending_mods, self.pending_vk),
+                     BS_PUSHBUTTON | WS_TABSTOP, pad, 116, 190, 30, IDC_HOTKEY)
+        self._mk_ctl(hwnd, "STATIC", T("dlg_hint"), SS_LEFT,
+                     pad, 158, 430, 20, IDC_HINT)
+
+        # 长截图开关：它还是实验性功能，遇到不合适的页面可以直接关掉，
+        # 关掉后工具条不再出现 ↓/↑，空格和方向键也不再进入长截图。
+        cb = self._mk_ctl(hwnd, "BUTTON", T("dlg_long"),
+                          BS_AUTOCHECKBOX | WS_TABSTOP,
+                          pad, 196, 430, 24, IDC_LONG)
+        if cb:
+            user32.SendMessageW(
+                cb, BM_SETCHECK,
+                wintypes.WPARAM(BST_CHECKED if self.long_enabled
+                                else BST_UNCHECKED), 0)
+        self._mk_ctl(hwnd, "STATIC", T("dlg_long_hint"), SS_LEFT,
+                     pad + 18, 222, 420, 20, IDC_LONG_HINT)
+
+        # 诊断：详细日志是隐私相关开关，说明必须常驻在复选框下面，
+        # 不能只放在 tooltip 里——用户看完复选框就得知道后果。
+        cb2 = self._mk_ctl(hwnd, "BUTTON", T("dlg_diag"),
+                           BS_AUTOCHECKBOX | WS_TABSTOP,
+                           pad, 250, 300, 22, IDC_DIAG)
+        if cb2:
+            user32.SendMessageW(
+                cb2, BM_SETCHECK,
+                wintypes.WPARAM(BST_CHECKED if self.diag_verbose
+                                else BST_UNCHECKED), 0)
+        self._mk_ctl(hwnd, "STATIC", T("dlg_diag_hint"), SS_LEFT,
+                     pad + 18, 272, 412, 40, IDC_DIAG_HINT)
+        self._mk_ctl(hwnd, "BUTTON", T("dlg_diag_export"),
+                     BS_PUSHBUTTON | WS_TABSTOP,
+                     cw - 144, 248, 120, 26, IDC_DIAG_EXPORT)
+
+        self._mk_ctl(hwnd, "BUTTON", T("dlg_ok"), BS_DEFPUSHBUTTON | WS_TABSTOP,
+                     cw - 206, ch - 62, 88, 30, IDC_OK)
+        self._mk_ctl(hwnd, "BUTTON", T("dlg_cancel"), BS_PUSHBUTTON | WS_TABSTOP,
+                     cw - 108, ch - 62, 84, 30, IDC_CANCEL)
+
+        user32.ShowWindow(hwnd, SW_SHOWNORMAL)
+        user32.SetForegroundWindow(hwnd)
+
+    def _dlg_refresh_hotkey(self):
+        ctl = self.dlg_ctls.get(IDC_HOTKEY)
+        if ctl:
+            user32.SetWindowTextW(
+                ctl, hotkey_label(self.pending_mods, self.pending_vk))
+
+    def _dlg_set_path(self, path):
+        ctl = self.dlg_ctls.get(IDC_PATH)
+        if ctl:
+            user32.SetWindowTextW(ctl, path)
+
+    def _dlg_browse(self):
+        """选文件夹。用新样式对话框；失败退回老样式，全程不让异常静默吞掉。"""
+        flags_list = [
+            BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+            BIF_RETURNONLYFSDIRS | BIF_EDITBOX,
+        ]
+        # BIF_NEWDIALOGSTYLE 要求本线程初始化过 COM，没初始化会直接返回
+        # NULL（还是“没反应”）。这里临时初始化，只有自己初始化成功才配对释放。
+        hr = ole32.OleInitialize(None)
+        try:
+            for flags in flags_list:
+                name_buf = ctypes.create_unicode_buffer(260)
+                bi = BROWSEINFOW()
+                bi.hwndOwner = self.dlg_hwnd
+                bi.pszDisplayName = ctypes.cast(
+                    name_buf, ctypes.POINTER(ctypes.c_wchar))
+                bi.lpszTitle = T("dlg_save_dir")
+                bi.ulFlags = flags
+                pidl, showed = run_watching_dialogs(
+                    lambda: shell32.SHBrowseForFolderW(ctypes.byref(bi)))
+                if not pidl:
+                    log("browse empty flags=0x%x shown=%s err=%s"
+                        % (flags, showed, ctypes.get_last_error()))
+                    # 用户自己点了取消就到此为止，不然会立刻又弹一个；
+                    # 只有对话框压根没出现（多半是新样式不受支持）才换样式重试。
+                    if showed:
+                        return
+                    continue
+                try:
+                    path = ctypes.create_unicode_buffer(520)
+                    if shell32.SHGetPathFromIDListW(pidl, path) and path.value:
+                        self._dlg_set_path(path.value)
+                        log("browse -> %s" % _safe_path(path.value))
+                        return
+                finally:
+                    ole32.CoTaskMemFree(pidl)
+                return
+        except Exception:
+            log("browse failed:\n" + traceback.format_exc())
+            self.show_toast(T("dlg_bad_dir"), 2.4)
+        finally:
+            if hr == 0:                     # S_OK：本线程由我初始化
+                ole32.OleUninitialize()
+
+    def _dlg_ok(self):
+        ctl = self.dlg_ctls.get(IDC_PATH)
+        n = user32.GetWindowTextLengthW(ctl) if ctl else 0
+        buf = ctypes.create_unicode_buffer(n + 2)
+        if ctl:
+            user32.GetWindowTextW(ctl, buf, n + 2)
+        path = buf.value.strip().strip('"')
+        if not path:
+            self.show_toast(T("dlg_bad_dir"), 2.4)
+            return
+        try:
+            os.makedirs(path, exist_ok=True)
+        except Exception:
+            self.show_toast(T("dlg_bad_dir"), 2.4)
+            return
+
+        if (self.pending_mods, self.pending_vk) != (self.hotkey_mods, self.hotkey_vk):
+            if not self._apply_hotkey(self.pending_mods, self.pending_vk):
+                self.show_toast(T("dlg_busy"), 2.8)
+                return
+
+        self.save_dir = path
+        self.cfg["save_dir"] = path
+        self.cfg["hotkey_mods"] = self.hotkey_mods
+        self.cfg["hotkey_vk"] = self.hotkey_vk
+        self.long_enabled = self._dlg_check(IDC_LONG, self.long_enabled)
+        self.cfg["long_enabled"] = self.long_enabled
+
+        # 详细诊断：从关到开必须先二次确认（默认按钮是「取消」），
+        # 确认过一次后不再打扰，只给 toast。
+        want_verbose = self._dlg_check(IDC_DIAG, self.diag_verbose)
+        if want_verbose and not self.diag_verbose:
+            if not self.cfg.get("diag_ack"):
+                if not self._confirm_verbose():
+                    return                      # 用户反悔：窗口留着，不改配置
+                self.cfg["diag_ack"] = 1
+            self._set_diag_verbose(True)
+            self.show_toast(T("toast_diag_on"), 3.6, level="warn")
+        elif not want_verbose and self.diag_verbose:
+            self._set_diag_verbose(False)
+            self.show_toast(T("toast_diag_off"), 2.6)
+
+        save_config(self.cfg)
+        self._update_tray_tip()
+        log("settings saved: dir=%s hotkey=%s long=%s verbose=%s"
+            % (_safe_path(path), self.hotkey_label, self.long_enabled,
+               self.diag_verbose))
+        self._dlg_close()
+        self.show_toast(T("toast_ready", hk=self.hotkey_label), 2.0)
+
+    def _dlg_check(self, cid, default):
+        ctl = self.dlg_ctls.get(cid)
+        if not ctl:
+            return default
+        r = user32.SendMessageW(ctl, BM_GETCHECK, 0, 0)
+        return int(r or 0) == BST_CHECKED
+
+    def _set_diag_verbose(self, v):
+        global VERBOSE
+        VERBOSE = bool(v)
+        self.diag_verbose = bool(v)
+        self.cfg["diag_verbose"] = bool(v)
+        self.cfg["diag_verbose_ts"] = int(time.time()) if v else 0
+        log("verbose diag %s" % ("ON: window titles will be logged"
+                                 if v else "OFF"))
+
+    def _confirm_verbose(self):
+        """首次开启详细诊断的二次确认。默认按钮是「取消」，防误触。"""
+        MB_OKCANCEL = 0x00000001
+        MB_ICONWARNING = 0x00000030
+        MB_DEFBUTTON2 = 0x00000100
+        try:
+            r = user32.MessageBoxW(
+                self.dlg_hwnd, T("dlg_diag_confirm"),
+                T("dlg_diag_confirm_title"),
+                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2)
+            return int(r) == 1             # IDOK
+        except Exception:
+            log("confirm verbose failed://n" + traceback.format_exc())
+            return False
+
+    def _dlg_export(self):
+        """导出诊断包。同步执行（<200ms），期间禁用按钮防连点。"""
+        if self._diag_busy:
+            return
+        btn = self.dlg_ctls.get(IDC_DIAG_EXPORT)
+        self._diag_busy = True
+        if btn:
+            user32.EnableWindow(btn, False)
+            user32.SetWindowTextW(btn, T("dlg_diag_working"))
+        path, why = "", "fail"
+        try:
+            path, why = export_diagnostics(self)
+        except Exception:
+            log("export diagnostics error://n" + traceback.format_exc())
+        finally:
+            self._diag_busy = False
+            if btn and user32.IsWindow(btn):
+                user32.EnableWindow(btn, True)
+                user32.SetWindowTextW(btn, T("dlg_diag_export"))
+        if why == "ok":
+            self.show_toast(T("diag_ok", name=os.path.basename(path)),
+                            4.2, level="ok")
+        elif why == "fallback":
+            self.show_toast(T("diag_fallback",
+                              dir=os.path.dirname(path)), 5.0, level="warn")
+            try:
+                os.startfile(os.path.dirname(path))
+            except Exception:
+                pass
+        else:
+            self.show_toast(T("diag_fail"), 3.0, level="fail")
+
+    def _dlg_close(self):
+        self.capturing = False
+        hwnd = self.dlg_hwnd
+        self.dlg_hwnd = None
+        self.dlg_ctls = {}
+        if hwnd and user32.IsWindow(hwnd):
+            user32.DestroyWindow(hwnd)
+
+    def _dlg_on_command(self, cid):
+        if cid == IDC_BROWSE:
+            try:
+                self._dlg_browse()
+            except Exception:
+                log("dlg browse error:\n" + traceback.format_exc())
+                self.show_toast(T("dlg_bad_dir"), 2.4)
+        elif cid == IDC_HOTKEY:
+            self.capturing = True
+            self.pending_mods = 0
+            self.pending_vk = 0
+            ctl = self.dlg_ctls.get(IDC_HOTKEY)
+            if ctl:
+                user32.SetWindowTextW(ctl, T("dlg_waiting"))
+            user32.SetFocus(self.dlg_hwnd)
+        elif cid == IDC_OK:
+            try:
+                self._dlg_ok()
+            except Exception:
+                log("dlg ok error:\n" + traceback.format_exc())
+                self.show_toast(T("dlg_bad_dir"), 2.4)
+        elif cid == IDC_DIAG_EXPORT:
+            try:
+                self._dlg_export()
+            except Exception:
+                log("dlg export error:\n" + traceback.format_exc())
+                self.show_toast(T("diag_fail"), 3.0, level="fail")
+        elif cid == IDC_CANCEL:
+            self._dlg_close()
+
+    def _dlg_on_key(self, vk):
+        if not self.capturing:
+            return False
+        if vk in (VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN):
+            return True
+        mods = 0
+        if user32.GetKeyState(VK_CONTROL) & 0x8000:
+            mods |= MOD_CONTROL
+        if user32.GetKeyState(VK_MENU) & 0x8000:
+            mods |= MOD_ALT
+        if user32.GetKeyState(VK_SHIFT) & 0x8000:
+            mods |= MOD_SHIFT
+        if (user32.GetKeyState(VK_LWIN) & 0x8000) or \
+                (user32.GetKeyState(VK_RWIN) & 0x8000):
+            mods |= MOD_WIN
+        if mods == 0:
+            self.show_toast(T("dlg_need_mod"), 2.6)
+            return True
+        self.pending_mods = mods
+        self.pending_vk = vk
+        self.capturing = False
+        self._dlg_refresh_hotkey()
+        user32.SetFocus(self.dlg_hwnd)
+        return True
+
+    def _paint(self, hwnd, img, x, y):
+        w, h = img.size
+        if self._dib_size != (w, h):
+            self._release_dib()
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = w
+            bmi.bmiHeader.biHeight = -h
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = BI_RGB
+            bits = ctypes.c_void_p()
+            hbmp = gdi32.CreateDIBSection(
+                self.hdc_screen, ctypes.byref(bmi), DIB_RGB_COLORS,
+                ctypes.byref(bits), None, 0,
+            )
+            if not hbmp:
+                log("CreateDIBSection failed: %s" % ctypes.get_last_error())
+                return
+            dc = gdi32.CreateCompatibleDC(self.hdc_screen)
+            old = gdi32.SelectObject(dc, hbmp)
+            self._dib_size = (w, h)
+            self._dib_bmp = hbmp
+            self._dib_dc = dc
+            self._dib_bits = bits
+            self._dib_old = old
+
+        data = img.convert("RGBA").tobytes("raw", "BGRA")
+        ctypes.memmove(self._dib_bits, data, len(data))
+
+        size = SIZE(w, h)
+        dst = POINT(x, y)
+        src = POINT(0, 0)
+        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+        ok = user32.UpdateLayeredWindow(
+            hwnd, self.hdc_screen, ctypes.byref(dst), ctypes.byref(size),
+            self._dib_dc, ctypes.byref(src), 0, ctypes.byref(blend), ULW_ALPHA,
+        )
+        if not ok:
+            log("UpdateLayeredWindow failed: %s" % ctypes.get_last_error())
+
+    def _release_dib(self):
+        if self._dib_dc:
+            gdi32.SelectObject(self._dib_dc, self._dib_old)
+            gdi32.DeleteDC(self._dib_dc)
+        if self._dib_bmp:
+            gdi32.DeleteObject(self._dib_bmp)
+        self._dib_size = None
+        self._dib_bmp = None
+        self._dib_dc = None
+        self._dib_bits = None
+        self._dib_old = None
+
+    # ------------------------------------------------------------ 提示条
+    def show_toast(self, text, seconds=2.6, level=None):
+        try:
+            f = _font(15)
+            pad_x, pad_y = 18, 12
+            tmp = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+            box = tmp.textbbox((0, 0), text, font=f)
+            tw, th = box[2] - box[0], box[3] - box[1]
+            dot = 18 if level else 0
+            w, h = tw + pad_x * 2 + dot, th + pad_y * 2
+            img = Image.new("RGB", (w, h), (28, 28, 30))
+            d = ImageDraw.Draw(img)
+            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=10, fill=(28, 28, 30))
+            if level:
+                # 绿=完整 / 黄=有缺口 / 红=失败，一眼看出这张图能不能用
+                color = {"ok": (52, 211, 153), "warn": (251, 191, 36),
+                         "fail": (248, 113, 113)}.get(level, (52, 211, 153))
+                cy = h // 2
+                d.ellipse([pad_x - 2, cy - 4, pad_x + 6, cy + 4], fill=color)
+            d.text((pad_x + dot, pad_y - box[1]), text, font=f,
+                   fill=(240, 240, 242))
+
+            if self.toast_hwnd:
+                user32.DestroyWindow(self.toast_hwnd)
+                self.toast_hwnd = None
+
+            sw = user32.GetSystemMetrics(SM_CXSCREEN)
+            sh = user32.GetSystemMetrics(SM_CYSCREEN)
+            x, y = sw - w - 28, sh - h - 72
+
+            hwnd = self._create_window(
+                w, h, x, y,
+                WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                None,
+            )
+            if not hwnd:
+                return
+            self.toast_hwnd = hwnd
+            self._paint(hwnd, img, x, y)
+            user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            self.toast_deadline = time.time() + seconds
+        except Exception:
+            log("toast error:\n" + traceback.format_exc())
+
+    def _hide_toast(self):
+        if self.toast_hwnd:
+            user32.DestroyWindow(self.toast_hwnd)
+            self.toast_hwnd = None
+
+    # ------------------------------------------------------------ 截图流程
+    def start_capture(self):
+        if self.hwnd:
+            return
+        try:
+            self._update_metrics()
+            # 先把提示条收掉，避免被拍进图里
+            self._hide_toast()
+            time.sleep(0.06)
+
+            self.full = ImageGrab.grab(all_screens=True).convert("RGB")
+            if self.full.size != (self.vw, self.vh):
+                log("size mismatch grab=%s virtual=%s" % (self.full.size, (self.vw, self.vh)))
+            black = Image.new("RGB", self.full.size, (0, 0, 0))
+            self.dark = Image.blend(self.full, black, 0.45)
+
+            self.start_pt = None
+            self.cur_pt = None
+            self.dragging = False
+            self.drag_mode = False
+            self.press_pt = None
+            self.action = None
+            self.need_render = False
+            self.hint_note = None
+            self.hover = None
+            self.hover_rect = None
+            self.long_rect = None
+            self.long_pending = None
+            self.long_prefill = None
+            self.long_edited = False
+            # 框已画好、工具条在等点击：sel 是屏幕坐标 (x1,y1,x2,y2)，
+            # sel_kind 区分「拖出来的框」和「单击选中的窗口」——前者框内
+            # 一个像素都不裁，后者长截图时用系统矩形预填。
+            self.sel = None
+            self.sel_kind = ""
+            self.tb_hover = None
+            # 一进来就识别鼠标下的窗口，省掉先动一下鼠标
+            try:
+                pt = POINT()
+                user32.GetCursorPos(ctypes.byref(pt))
+                self._update_hover((pt.x - self.vx, pt.y - self.vy))
+            except Exception:
+                pass
+
+            hwnd = self._create_window(
+                self.vw, self.vh, self.vx, self.vy,
+                WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                self.hcursor, title=self.WND_OVERLAY,
+            )
+            if not hwnd:
+                return
+            self.hwnd = hwnd
+            self._paint(hwnd, self.dark, self.vx, self.vy)
+            user32.ShowWindow(hwnd, SW_SHOW)
+            user32.SetForegroundWindow(hwnd)
+            user32.SetFocus(hwnd)
+            user32.SetWindowPos(
+                hwnd, wintypes.HWND(HWND_TOPMOST), self.vx, self.vy,
+                self.vw, self.vh, 0x0040,
+            )
+        except Exception:
+            log("start_capture error:\n" + traceback.format_exc())
+            self._cleanup_capture()
+
+    def _bbox(self):
+        if not self.start_pt or not self.cur_pt:
+            return None
+        x1, y1 = self.start_pt
+        x2, y2 = self.cur_pt
+        x1, x2 = min(x1, x2), max(x1, x2)
+        y1, y2 = min(y1, y2), max(y1, y2)
+        x1 = max(0, min(x1, self.vw))
+        x2 = max(0, min(x2, self.vw))
+        y1 = max(0, min(y1, self.vh))
+        y2 = max(0, min(y2, self.vh))
+        return x1, y1, x2, y2
+
+    # ------------------------------------------------------------ 绘制
+    def _rect_rel(self, rect):
+        """屏幕坐标 -> 截图位图坐标（考虑多显示器负坐标，并做边界裁剪）。"""
+        x1, y1, x2, y2 = rect
+        x1 = max(0, min(x1 - self.vx, self.vw))
+        x2 = max(0, min(x2 - self.vx, self.vw))
+        y1 = max(0, min(y1 - self.vy, self.vh))
+        y2 = max(0, min(y2 - self.vy, self.vh))
+        return x1, y1, x2, y2
+
+    def _update_hover(self, pt):
+        sx, sy = pt[0] + self.vx, pt[1] + self.vy
+        try:
+            hit = hit_test_window(sx, sy)
+        except Exception:
+            hit = None
+        rect = hit[1] if hit else None
+        if rect != self.hover_rect or (hit and self.hover and hit[0] != self.hover[0]):
+            self.hover = hit
+            self.hover_rect = rect
+            self.need_render = True
+            if hit:
+                log("hover cls=%s rect=%s title=%s"
+                    % (hit[3], hit[1], _safe_title(hit[2])))
+            else:
+                log("hover none")
+
+    def _draw_tag(self, d, text, x, y):
+        f = _font(13)
+        tb = d.textbbox((0, 0), text, font=f)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        lx, ly = x, y - th - 12
+        if ly < 2:
+            lx, ly = x + 6, y + 6
+        d.rectangle([lx, ly, lx + tw + 12, ly + th + 8], fill=ACCENT)
+        d.text((lx + 6, ly + 4 - tb[1]), text, font=f, fill=(255, 255, 255))
+
+    def _draw_hint(self, d, img, text, accent=False):
+        f = _font(14)
+        tb = d.textbbox((0, 0), text, font=f)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        pad_x, pad_y = 16, 11
+        bw, bh = tw + pad_x * 2, th + pad_y * 2
+        bx = max(8, (img.width - bw) // 2)
+        by = max(8, img.height - bh - 72)
+        d.rounded_rectangle(
+            [bx, by, bx + bw, by + bh], radius=9,
+            fill=(176, 42, 44) if accent else (28, 28, 30))
+        d.text((bx + pad_x, by + pad_y - tb[1]), text, font=f,
+               fill=(245, 245, 248))
+
+    # ------------------------------------------------------------ 选区工具条
+    def _toolbar_layout(self):
+        """工具条的 (背景矩形, [(动作, 文案, 按钮矩形)])，都算在位图坐标里。
+
+        优先贴在框的下方；下方放不下就翻到上方；实在没地方就贴屏幕边。
+        工具条只在选区层里画，开截之前选区层就销毁了，不会进画面。
+        """
+        items = [
+            ("copy", T("tb_copy"), 56),
+            ("save", T("tb_save"), 56),
+        ]
+        if self.long_enabled:
+            items += [
+                ("long_down", T("tb_long_down"), 88),
+                ("long_up", T("tb_long_up"), 88),
+            ]
+        pad, gap, bh = 6, 4, 36
+        tw = pad * 2 + sum(w for _k, _l, w in items) + gap * (len(items) - 1)
+        th = bh + pad * 2
+        r = self._rect_rel(self.sel)
+        x = min(max(8, r[2] - tw), max(8, self.vw - tw - 8))
+        y = r[3] + 8
+        if y + th > self.vh - 8:
+            y = r[1] - th - 8
+        y = max(8, y)
+        rects = []
+        cx = x + pad
+        for key, label, w in items:
+            rects.append((key, label, (cx, y + pad, w, bh)))
+            cx += w + gap
+        return (x, y, tw, th), rects
+
+    def _toolbar_hit(self, pt):
+        if not self.sel:
+            return None
+        try:
+            _box, rects = self._toolbar_layout()
+        except Exception:
+            return None
+        for key, _label, (x, y, w, h) in rects:
+            if x <= pt[0] < x + w and y <= pt[1] < y + h:
+                return key
+        return None
+
+    def _draw_toolbar(self, d):
+        box, rects = self._toolbar_layout()
+        x, y, w, h = box
+        d.rounded_rectangle([x, y, x + w - 1, y + h - 1], radius=10,
+                            fill=(28, 28, 30, 244),
+                            outline=(96, 96, 102, 255), width=1)
+        f = _font(13)
+        for key, label, (bx, by, bw, bh) in rects:
+            hot = (key == self.tb_hover)
+            if key in ("long_down", "long_up"):
+                fill = (200, 54, 56) if hot else (168, 42, 44)
+            else:
+                fill = (86, 86, 92) if hot else (56, 56, 60)
+            d.rounded_rectangle([bx, by, bx + bw - 1, by + bh - 1],
+                                radius=7, fill=fill)
+            tb = d.textbbox((0, 0), label, font=f)
+            d.text((bx + (bw - (tb[2] - tb[0])) // 2,
+                    by + (bh - (tb[3] - tb[1])) // 2 - tb[1]),
+                   label, font=f, fill=(245, 245, 248))
+
+    def render(self):
+        if not self.full:
+            return
+        img = self.dark.copy()
+        d = ImageDraw.Draw(img)
+
+        if self.dragging and self.drag_mode:
+            bbox = self._bbox()
+            if bbox:
+                x1, y1, x2, y2 = bbox
+                if x2 - x1 > 0 and y2 - y1 > 0:
+                    img.paste(self.full.crop(bbox), (x1, y1))
+                    d.rectangle([x1, y1, x2 - 1, y2 - 1], outline=ACCENT, width=2)
+                    self._draw_tag(d, "%d × %d" % (x2 - x1, y2 - y1), x1, y1)
+        elif self.sel:
+            r = self._rect_rel(self.sel)
+            if r[2] > r[0] and r[3] > r[1]:
+                # 框已定：整块恢复亮度，工具条贴在框外
+                img.paste(self.full.crop(r), (r[0], r[1]))
+                d.rectangle([r[0], r[1], r[2] - 1, r[3] - 1],
+                            outline=ACCENT, width=2)
+                self._draw_tag(d, "%d × %d" % (r[2] - r[0], r[3] - r[1]),
+                               r[0], r[1])
+        elif self.long_rect:
+            x, y, w, h = self.long_rect
+            r = self._rect_rel((x, y, x + w, y + h))
+            if r[2] > r[0] and r[3] > r[1]:
+                # 待确认的长截图框：亮起来 + 红框，尺寸直接标出来
+                img.paste(self.full.crop(r), (r[0], r[1]))
+                d.rectangle([r[0], r[1], r[2] - 1, r[3] - 1],
+                            outline=ACCENT, width=2)
+                self._draw_tag(d, "%d × %d  长截图" % (r[2] - r[0], r[3] - r[1]),
+                               r[0], r[1])
+        elif self.hover_rect:
+            r = self._rect_rel(self.hover_rect)
+            x1, y1, x2, y2 = r
+            if x2 - x1 > 0 and y2 - y1 > 0:
+                # 选区恢复原亮度，四周压暗 —— 一眼看出截的是哪块
+                img.paste(self.full.crop(r), (x1, y1))
+                d.rectangle([x1, y1, x2 - 1, y2 - 1], outline=ACCENT, width=2)
+                self._draw_tag(d, "%d × %d" % (x2 - x1, y2 - y1), x1, y1)
+
+        note = None
+        if self.hint_note and time.time() < self.hint_note_until:
+            note = self.hint_note
+        if note:
+            self._draw_hint(d, img, note, accent=True)
+        elif self.dragging and self.drag_mode:
+            self._draw_hint(d, img, T("hint_drag"))
+        elif self.long_rect:
+            key = "hint_long_box"
+            if self.long_edited:
+                key = "hint_long_box_i"
+                # 只做几何判断：框是否压到了窗口客户区的上/下边缘。压到边缘
+                # 就意味着把工具栏/状态栏圈进了截图区，它们不跟着滚，会被
+                # 逐段拼进长图。这里只提醒，不擅自裁剪——框是用户画的。
+                cr = (self._client_rect(self.hover[0])
+                      if self.hover and self.hover[0] else None)
+                if cr:
+                    bx, by, bw2, bh2 = self.long_rect
+                    if (abs(by - cr[1]) <= 3
+                            or abs(by + bh2 - (cr[1] + cr[3])) <= 3):
+                        key = "hint_long_box_edge"
+            self._draw_hint(d, img, T(key), accent=True)
+        elif self.hover_rect:
+            self._draw_hint(d, img, T("hint_window"))
+        else:
+            self._draw_hint(d, img, T("hint_free"))
+
+        # 工具条最后画：它是唯一的操作入口，不能被提示条盖住
+        if self.sel:
+            self._draw_toolbar(d)
+
+        self._paint(self.hwnd, img, self.vx, self.vy)
+
+    def _save_image(self, img, note="", clipboard=True, save_file=True,
+                    level=None, long=False):
+        try:
+            path = ""
+            if save_file:
+                os.makedirs(self.save_dir, exist_ok=True)
+                path = os.path.join(
+                    self.save_dir, time.strftime("shot_%Y%m%d_%H%M%S") + ".png")
+                img.save(path, "PNG")
+            ok = False
+            if clipboard:
+                ok = copy_image_to_clipboard(img)
+            size_txt = "%d × %d" % img.size
+            if save_file:
+                log("saved %s clipboard=%s note=%s" % (_safe_path(path), ok, note))
+            else:
+                log("copied size=%s ok=%s note=%s" % (size_txt, ok, note))
+            if long:
+                text = T("toast_long_saved", size=size_txt)
+            elif clipboard and save_file:
+                text = (T("toast_copied", size=size_txt) if ok
+                        else T("toast_saved_only", size=size_txt))
+            elif clipboard:
+                text = (T("toast_copied", size=size_txt) if ok
+                        else T("toast_clip_fail", size=size_txt))
+            else:
+                text = T("toast_file_only", size=size_txt)
+            self.show_toast(text + note, 2.2 if not note else 3.2, level=level)
+        except Exception:
+            log("save error:\n" + traceback.format_exc())
+
+    def _finish_capture(self):
+        bbox = self._bbox()
+        if not bbox or (bbox[2] - bbox[0]) < 4 or (bbox[3] - bbox[1]) < 4:
+            return
+        self._save_image(self.full.crop(bbox))
+
+    def _finish_window(self):
+        """单击未拖动：截鼠标下那个窗口的完整外框。"""
+        if not self.hover_rect or not self.full:
+            log("finish_window skipped, rect=%s full=%s"
+                % (self.hover_rect, bool(self.full)))
+            return
+        r = self._rect_rel(self.hover_rect)
+        if (r[2] - r[0]) < 8 or (r[3] - r[1]) < 8:
+            return
+        log("finish_window rect=%s -> %s" % (self.hover_rect, r))
+        self._save_image(self.full.crop(r))
+
+    def _cleanup_capture(self):
+        self.hwnd = None
+        self.full = None
+        self.dark = None
+        self.start_pt = None
+        self.cur_pt = None
+        self.dragging = False
+        self.drag_mode = False
+        self.press_pt = None
+        self.need_render = False
+        self.hover = None
+        self.hover_rect = None
+        self.hint_note = None
+        self.long_rect = None
+        self.long_pending = None
+        self.long_prefill = None
+        self.long_edited = False
+        self.sel = None
+        self.sel_kind = ""
+        self.tb_hover = None
+
+    def cancel_capture(self):
+        self.action = "cancel"
+        if self.hwnd:
+            user32.DestroyWindow(self.hwnd)
+
+    def _on_window_closed(self):
+        act = self.action
+        self.action = None
+        self.hwnd = None
+        if act == "finish":
+            self._finish_capture()
+        elif act == "window":
+            self._finish_window()
+        elif act == "copy_sel":
+            img = self._sel_image()
+            if img is not None:
+                self._save_image(img, clipboard=True, save_file=False)
+        elif act == "save_sel":
+            img = self._sel_image()
+            if img is not None:
+                self._save_image(img, clipboard=False, save_file=True)
+        # act == "long"：self.long_job 已就位，由主循环在 WndProc 栈外执行
+        self.full = None
+        self.dark = None
+        self.start_pt = None
+        self.cur_pt = None
+        self.dragging = False
+        self.drag_mode = False
+        self.press_pt = None
+        self.need_render = False
+        self.hover = None
+        self.hover_rect = None
+        self.hint_note = None
+        self.sel = None
+        self.sel_kind = ""
+        self.tb_hover = None
+
+    def _sel_image(self):
+        if not self.sel or not self.full:
+            return None
+        r = self._rect_rel(self.sel)
+        if (r[2] - r[0]) < 4 or (r[3] - r[1]) < 4:
+            return None
+        return self.full.crop(r)
+
+    def _on_toolbar(self, key):
+        """选区工具条的点击入口。"""
+        if key == "copy":
+            self.action = "copy_sel"
+        elif key == "save":
+            self.action = "save_sel"
+        elif key in ("long_down", "long_up"):
+            self._start_long_from_sel(1 if key == "long_down" else -1)
+            return
+        else:
+            return
+        if self.hwnd:
+            user32.DestroyWindow(self.hwnd)
+
+    def _flash_hint(self, text, sec=2.4):
+        """在选区层上闪一条提示，不弹窗、不打断操作。"""
+        self.hint_note = text
+        self.hint_note_until = time.time() + sec
+        self.need_render = True
+
+    def _start_long_from_sel(self, direction):
+        """按当前选区直接开长截图：工具条点 ↓/↑，或键盘 空格/↑。"""
+        if not self.long_enabled:
+            self._flash_hint(T("hint_long_off"))
+            return
+        if not self.sel or not self.full:
+            return
+        sx1, sy1, sx2, sy2 = self.sel
+        base = self._clip_rect((sx1, sy1, sx2 - sx1, sy2 - sy1))
+        if not base:
+            return
+        # 注意：不能用 WindowFromPoint 找目标——选区层本身是全屏置顶窗口，
+        # 会先命中它（然后被「全屏窗口不注入」的保护挡掉）。这里用拖动前
+        # 悬停到的真实窗口；框画在哪个窗口上，就滚哪个窗口。
+        root = self.hover[0] if self.hover else None
+        target, trect, kind = find_scroll_target(base, root)
+        if not target:
+            self.hint_note = T("toast_long_unsupported")
+            self.hint_note_until = time.time() + 3.0
+            self.need_render = True
+            log("long unsupported from toolbar, sel=%s" % (self.sel_kind,))
+            return
+        if self.sel_kind == "window":
+            # 单击选中的是整个窗口：长截图改用系统矩形预填（Chromium 渲染
+            # 子窗口 / 客户区 / 可滚动控件），天然避开标签栏、地址栏、状态栏。
+            rect = trect
+            if kind == "wheel":
+                rw = user32.GetAncestor(target, 2) or target
+                rect = self._render_rect(rw) or self._client_rect(rw) or trect
+            rect = self._clip_rect(rect) or base
+            rect = self._snap_box(rect)
+            exact = False
+            log("long from window sel=%s prefill=%s" % (base, rect))
+        else:
+            # 手画的框就是最终框，一个像素都不裁
+            rect = base
+            exact = True
+        anchor = None
+        if self.press_pt:
+            anchor = (self.press_pt[0] + self.vx, self.press_pt[1] + self.vy)
+        title = self.hover[2] if self.hover else ""
+        self.long_job = (rect, target, trect, title, kind, exact, anchor,
+                         direction)
+        self.action = "long"
+        log("long pick rect=%s exact=%s dir=%s sel=%s"
+            % (rect, exact, direction, self.sel_kind))
+        if self.hwnd:
+            user32.DestroyWindow(self.hwnd)
+
+    # ------------------------------------------------------------ 滚动长截图
+    def _build_long_frame(self, w, h, text, side="top"):
+        """画提示框：外圈一行状态条 + 红框，中间完全透明。
+
+        返回 (图, 截图区在图里的纵向起点)。状态条放在截图区**外面**：
+        上方没地方就放下面。绝不通过缩小截图区来腾位置——那会直接吃掉
+        画面顶部，而且状态条文字每帧都在变，正是固定栏被逐段贴进长图的
+        根源。
+        """
+        bw, pad_top = 3, 38
+        W = w + bw * 2
+        H = h + pad_top + bw * 2
+        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        bar_h = pad_top - 6
+        if side == "top":
+            cy = pad_top + bw      # 截图区顶边；上边框留在它上面 bw 行
+            bar = [0, 0, W - 1, bar_h]
+        else:
+            cy = bw * 2            # 上面同样要让出 bw 行给上边框
+            bar = [0, H - bar_h - 1, W - 1, H - 1]
+        d.rounded_rectangle(bar, radius=9, fill=(28, 28, 30, 240))
+        f = _font_fit(d, text, W - 20)
+        tb = d.textbbox((0, 0), text, font=f)
+        d.text((10, bar[1] + (bar_h - (tb[3] - tb[1])) // 2 - tb[1]), text,
+               font=f, fill=(240, 240, 242))
+        # 红框必须画在截图区**外面**：PIL 的描边是向内生长的，若从 cy 起画，
+        # 上边那 bw 行正好压住截图区第 1~bw 行；下边同理压住最后几行。
+        # 结果就是每一段条带的首/尾都带一条红线（向下时 sb=0 尤其明显）。
+        d.rectangle([0, cy - bw, W - 1, cy + h + bw - 1],
+                    outline=ACCENT + (255,), width=bw)
+        return img, cy
+
+    @staticmethod
+    def _bar_side(rect, vy, vh):
+        """状态条放上边还是下边：只选「外面真有地方」的那一侧。"""
+        x, y, w, h = rect
+        if y - 41 >= vy:
+            return "top"
+        if y + h + 41 <= vy + vh:
+            return "bottom"
+        return "top"          # 两边都没地方：贴屏幕顶，至少不盖住内容下沿
+
+    def _show_long_frame(self, rect, side="top"):
+        x, y, w, h = rect
+        bw = 3
+        img, cy = self._build_long_frame(w, h, T("long_pick"), side)
+        px, py = x - bw, y - cy
+        hwnd = self._create_window(
+            img.width, img.height, px, py,
+            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            None, title="SnipToolLongFrame",
+        )
+        if not hwnd:
+            return None
+        self._paint(hwnd, img, px, py)
+        user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        return hwnd
+
+    def _update_long_frame(self, hwnd, rect, text, side="top"):
+        if not hwnd or not user32.IsWindow(hwnd):
+            return
+        x, y, w, h = rect
+        bw = 3
+        img, cy = self._build_long_frame(w, h, text, side)
+        self._paint(hwnd, img, x - bw, y - cy)
+
+    @staticmethod
+    def _destroy_long_frame(hwnd):
+        if hwnd:
+            try:
+                if user32.IsWindow(hwnd):
+                    user32.DestroyWindow(hwnd)
+            except Exception:
+                pass
+
+    def _snap_box(self, rect):
+        """把框的上下边挪到最近的行间空隙，避免把一行字切成两半。
+
+        只在 ±10px 内找一条「几乎没有起伏」的行（行距的空隙），找不到就
+        原样返回。这一步发生在框显示之前，用户看得见；而且最多挪 10px，
+        不会改变「截哪块」的意思，只是让首尾行保持完整。
+        """
+        if not self.full:
+            return rect
+        x, y, w, h = rect
+        rw = min(w, self.full.width - (x - self.vx))
+        if rw < 8:
+            return rect
+        bw, bh = self.full.size
+
+        def blank(sy):
+            ry = sy - self.vy
+            if ry < 0 or ry >= bh:
+                return False
+            row = self.full.crop((x - self.vx, ry,
+                                  x - self.vx + rw, ry + 1)).convert("L")
+            vals = list(row.getdata())
+            if not vals:
+                return False
+            # 真正的行间空隙：整行几乎纯浅色。阈值必须比抗锯齿的浅灰更严，
+            # 否则会把「字的顶边那一行」当成空隙，切出来还是半截字。
+            return (max(vals) - min(vals)) < 10 and min(vals) > 170
+
+        top, bot = y, y + h
+        for d in range(0, 17):
+            if blank(top - d):
+                top -= d
+                break
+        for d in range(0, 17):
+            if blank(bot + d):
+                bot += d
+                break
+        if (bot - top) < 48:
+            return rect
+        if (top, bot) != (y, y + h):
+            log("long box snap %d->%d / %d->%d" % (y, top, y + h, bot))
+        return (x, top, w, bot - top)
+
+    def _clip_rect(self, rect):
+        """把 (x, y, w, h) 裁到虚拟屏幕内；裁完太小返回 None。"""
+        x, y, w, h = rect
+        x1, y1 = max(x, self.vx), max(y, self.vy)
+        x2, y2 = min(x + w, self.vx + self.vw), min(y + h, self.vy + self.vh)
+        if (x2 - x1) < 48 or (y2 - y1) < 48:
+            return None
+        return (x1, y1, x2 - x1, y2 - y1)
+
+    @staticmethod
+    def _client_rect(hwnd):
+        """窗口客户区的屏幕矩形 (x, y, w, h)：不含标题栏和边框。"""
+        try:
+            r = wintypes.RECT()
+            if not user32.GetClientRect(hwnd, ctypes.byref(r)):
+                return None
+            pt = POINT(0, 0)
+            if not user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+                return None
+            w, h = int(r.right), int(r.bottom)
+            if w < 48 or h < 48:
+                return None
+            return (int(pt.x), int(pt.y), w, h)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _render_rect(hwnd):
+        """Chromium/CEF：渲染子窗口就是页面视口，连工具栏都不含。
+
+        这是「确定性」的边界来源——比事后从像素里猜哪几行是地址栏可靠得多。
+        找不到就返回 None，由调用方退回客户区。
+        """
+        found = []
+        CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(h, l):
+            cls = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(h, cls, 128)
+            if cls.value == "Chrome_RenderWidgetHostHWND":
+                r = wintypes.RECT()
+                if user32.GetWindowRect(h, ctypes.byref(r)):
+                    w, hh = int(r.right - r.left), int(r.bottom - r.top)
+                    if w >= 160 and hh >= 160:
+                        found.append((w * hh,
+                                      (int(r.left), int(r.top), w, hh)))
+            return True
+        try:
+            user32.EnumChildWindows(hwnd, CB(cb), 0)
+        except Exception:
+            return None
+        if not found:
+            return None
+        found.sort(reverse=True)
+        return found[0][1]
+
+    def _prefill_long(self):
+        """空格：先给出一个「看得见、拖得动」的长截图框，不直接开截。
+
+        框只决定截多大；往哪儿滚仍由 find_scroll_target 按框中心做确定性
+        查找。框画在屏幕上，觉得不对可以拖——这比让算法在后台决定一切
+        要可靠得多，也是 ShareX / eSearch 一致的做法。
+        """
+        if not self.long_enabled:
+            self._flash_hint(T("hint_long_off"))
+            return
+        if self.long_rect:
+            return
+        if not self.hover_rect or (self.hover and self.hover[0] is None):
+            # 桌面整屏没有可滚动的内容，明确提示而不是静默无反应
+            self.hint_note = T("toast_long_need")
+            self.hint_note_until = time.time() + 2.6
+            self.need_render = True
+            return
+        x1, y1, x2, y2 = self.hover_rect
+        base = self._clip_rect((x1, y1, x2 - x1, y2 - y1))
+        if not base:
+            self.hint_note = T("toast_long_need")
+            self.hint_note_until = time.time() + 2.6
+            self.need_render = True
+            return
+        # 只驱动应用自己的滚动接口。找不到就当场说明白——绝不去模拟滚轮，
+        # 那东西在游戏里可能被反作弊当成外部输入。
+        target, trect, kind = find_scroll_target(
+            base, self.hover[0] if self.hover else None)
+        if not target:
+            self.hint_note = T("toast_long_unsupported")
+            self.hint_note_until = time.time() + 3.0
+            self.need_render = True
+            log("long unsupported, cls=%s"
+                % (self.hover[3] if self.hover else "?"))
+            return
+        # 预填框：带 WS_VSCROLL 的控件本身就是内容区（状态栏在它外面）；
+        # 自绘窗口没有这种控件，退一步用客户区，标题栏和边框先排除掉。
+        rect = trect
+        if kind == "wheel":
+            root = user32.GetAncestor(target, 2) or target
+            rect = (self._render_rect(root)
+                    or self._client_rect(root) or trect)
+        rect = self._clip_rect(rect) or base
+        rect = self._snap_box(rect)
+        try:
+            cur = POINT()
+            user32.GetCursorPos(ctypes.byref(cur))
+            anchor = (int(cur.x), int(cur.y))
+        except Exception:
+            anchor = None
+        log("long target=%s kind=%s rect=%s prefill=%s cls=%s"
+            % (target, kind, trect, rect, self.hover[3] if self.hover else "?"))
+        self.long_pending = (target, trect,
+                             self.hover[2] if self.hover else "", kind, anchor)
+        self.long_rect = rect
+        self.long_prefill = rect
+        self.long_edited = False
+        self.need_render = True
+
+    def _confirm_long(self):
+        """回车 / 再按空格：按屏幕上的这个框开截。"""
+        if not self.long_rect or not self.long_pending:
+            return
+        target, trect, title, kind, anchor = self.long_pending
+        self.long_job = (self.long_rect, target, trect, title, kind,
+                         self.long_edited, anchor, 0)
+        log("long pick rect=%s exact=%s" % (self.long_rect, self.long_edited))
+        self.action = "long"
+        if self.hwnd:
+            user32.DestroyWindow(self.hwnd)
+
+    def _cancel_long_pick(self):
+        self.long_rect = None
+        self.long_pending = None
+        self.long_prefill = None
+        self.long_edited = False
+        self.need_render = True
+
+    def _run_long_capture(self, job):
+        """长截图入口：窗口置前 -> 挂提示条 -> 交给 LongShot 跑。
+
+        真正的拼接逻辑在 LongShot 里（不碰 Win32），这里只负责把窗口弄到
+        前台、把提示条挂上、跑完把图存下来。
+        """
+        rect, target, trect, title, kind, exact, anchor, direction = job
+        if trect:
+            # 只做边界求交：用户框到滚动控件外面时不越界，但**绝不**用
+            # 控件的整块矩形盖掉用户框的位置——那正是过去「总是整窗截图」
+            # 的原因，也是工具栏/状态栏被逐段贴进长图的源头。
+            rx = max(rect[0], trect[0])
+            ry = max(rect[1], trect[1])
+            rr = min(rect[0] + rect[2], trect[0] + trect[2])
+            rb = min(rect[1] + rect[3], trect[1] + trect[3])
+            if rr - rx >= 48 and rb - ry >= 48:
+                rect = (rx, ry, rr - rx, rb - ry)
+        x, y, w, h = rect
+        if w < 48 or h < 48:
+            self.show_toast(T("toast_long_fail"), 2.6)
+            return
+        # 提示条只挑「截图区外面真的有地方」的一侧，绝不靠缩小截图区来腾位置
+        side = self._bar_side(rect, self.vy, self.vh)
+        log("long start rect=%s title=%s side=%s exact=%s"
+            % (rect, _safe_title(title), side, exact))
+        # 截图期间窗口得在前台，否则 BitBlt 抓到的是被挡住的内容
+        try:
+            holder = user32.GetAncestor(target, 2) or target
+            if user32.IsIconic(holder):
+                user32.ShowWindow(holder, SW_RESTORE)
+            ok = force_foreground(holder)
+            log("long foreground ok=%s fg=%s target=%s holder=%s"
+                % (ok, user32.GetForegroundWindow(), target, holder))
+        except Exception:
+            pass
+        # 别带着还按着的空格进长截图：空格在大多数窗口里等于翻一页，
+        # 页面会在「抓第一帧」和「发第一次滚动」之间偷偷滚一屏，直接拼断
+        t0 = time.time()
+        while (user32.GetAsyncKeyState(VK_SPACE) & 0x8000) and time.time() - t0 < 1.0:
+            time.sleep(0.02)
+        time.sleep(0.2)
+
+        frame = self._show_long_frame(rect, side)
+        # 丢掉进入长截图之前排队的热键消息：否则启动时那一下 Ctrl+Alt+A
+        # 会在第一帧就被当成「再按一次 = 完成」，看起来就是一点就断
+        drain = MSG()
+        while user32.PeekMessageW(ctypes.byref(drain), None, 0, 0, PM_REMOVE):
+            if (not drain.hwnd and drain.message == WM_HOTKEY
+                    and int(drain.wParam) == 1):
+                continue
+            user32.TranslateMessage(ctypes.byref(drain))
+            user32.DispatchMessageW(ctypes.byref(drain))
+
+        ad = _LongAdapter(self, rect, target, frame, side,
+                          x - self.vx, y - self.vy, kind, anchor)
+        shot = LongShot(ad, w, h, exact=exact, direction=direction,
+                        auto_save=True)
+        try:
+            ad.grab()
+            if ad.black:
+                # 独占全屏 DirectX 窗口 BitBlt 只能拿到全黑，先认出来再动手，
+                # 别对着游戏乱发滚轮还存一张废图
+                self.show_toast(T("toast_long_black"), 3.6, level="fail")
+                return
+            out = shot.run()
+        except Exception:
+            log("long run error:\n" + traceback.format_exc())
+            out = None
+            shot.reason = "error"
+        finally:
+            ad.close()            # 卸载键盘钩子，避免影响全局输入
+            self._destroy_long_frame(frame)
+
+        if out is None:
+            log("long aborted reason=%s" % shot.reason)
+            if shot.reason in ("esc", "esc_auto"):
+                self.show_toast(T("toast_long_cancel"), 1.6)
+            else:
+                self.show_toast(T("toast_long_fail"), 2.8, level="fail")
+            return
+        # 结束原因一定要说出来，否则用户只看到「突然停了」
+        note = ""
+        level = "ok"
+        if not shot.parts:
+            note = T("toast_long_single")
+            level = "warn"
+        elif shot.limit:
+            note = T("toast_long_limit")
+            level = "warn"
+        elif shot.gaps >= 3:
+            note = T("toast_long_gaps", n=shot.gaps)
+            level = "warn"
+        elif shot.reason == "timeout":
+            note = T("toast_long_timeout")
+            level = "warn"
+        self._save_image(out, note, level=level, long=True)
+
+    # ------------------------------------------------------------ 消息处理
+    @staticmethod
+    def _xy(lparam):
+        v = int(lparam) & 0xFFFFFFFF
+        x = v & 0xFFFF
+        y = (v >> 16) & 0xFFFF
+        if x & 0x8000:
+            x -= 0x10000
+        if y & 0x8000:
+            y -= 0x10000
+        return x, y
+
+    def _handle(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == WM_HOTKEY:
+                if wparam == 1:
+                    self.start_capture()
+                elif wparam == 2:
+                    self.quit()
+                return 0
+
+            if msg == WM_TRAY and hwnd and hwnd == self.tray_hwnd:
+                event = int(lparam) & 0xFFFF
+                if event == WM_RBUTTONUP:
+                    self._show_tray_menu()
+                elif event == WM_LBUTTONDBLCLK:
+                    self.start_capture()
+                return 0
+
+            if msg == WM_ALREADY_RUNNING:
+                self.show_toast(T("toast_running", hk=self.hotkey_label), 2.0)
+                return 0
+
+            if msg == WM_OPEN_SETTINGS:
+                self.open_settings()
+                return 0
+
+            if hwnd and hwnd == self.dlg_hwnd:
+                if msg == WM_COMMAND:
+                    self._dlg_on_command(int(wparam) & 0xFFFF)
+                    return 0
+                if msg == WM_KEYDOWN:
+                    if self._dlg_on_key(int(wparam)):
+                        return 0
+                if msg == WM_CLOSE:
+                    self._dlg_close()
+                    return 0
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            if msg == WM_SETCURSOR and hwnd == self.hwnd and self.hcursor:
+                user32.SetCursor(self.hcursor)
+                return 1
+
+            if hwnd == self.hwnd and self.hwnd:
+                if msg == WM_LBUTTONDOWN:
+                    pt = self._xy(lparam)
+                    if self.sel:
+                        hit = self._toolbar_hit(pt)
+                        if hit:
+                            self._on_toolbar(hit)
+                            return 0
+                        # 点在按钮外：当作重新画框；先把悬停窗口刷成当前点
+                        # 下的窗口，否则松手时会选中「上一次」那个窗口
+                        self.sel = None
+                        self.sel_kind = ""
+                        self.tb_hover = None
+                        self._update_hover(pt)
+                    self.press_pt = pt
+                    self.start_pt = pt
+                    self.cur_pt = pt
+                    self.dragging = True
+                    self.drag_mode = False
+                    if self.long_rect:
+                        # 已在选框阶段：这一拖是「改框」，先把旧框收起来
+                        self.long_rect = None
+                    self.need_render = True
+                    return 0
+                if msg == WM_MOUSEMOVE:
+                    pt = self._xy(lparam)
+                    if self.dragging:
+                        self.cur_pt = pt
+                        # 超过阈值才算拖拽，否则松手时就按「单击截窗口」处理
+                        if not self.drag_mode and self.press_pt:
+                            if (abs(pt[0] - self.press_pt[0]) > 4
+                                    or abs(pt[1] - self.press_pt[1]) > 4):
+                                self.drag_mode = True
+                        self.need_render = True
+                    elif self.sel:
+                        hit = self._toolbar_hit(pt)
+                        if hit != self.tb_hover:
+                            self.tb_hover = hit
+                            self.need_render = True
+                    elif self.long_rect:
+                        pass          # 框已定：不再跟着鼠标改高亮，免得看花眼
+                    else:
+                        self._update_hover(pt)
+                    return 0
+                if msg == WM_LBUTTONUP:
+                    if self.dragging:
+                        self.cur_pt = self._xy(lparam)
+                        was_drag = self.drag_mode
+                        self.dragging = False
+                        if self.long_pending:
+                            # 选框阶段：拖出来的框就是最终框，松手不截图
+                            if was_drag:
+                                b = self._bbox()
+                                if b and (b[2] - b[0]) >= 48 and (b[3] - b[1]) >= 48:
+                                    box = (b[0] + self.vx, b[1] + self.vy,
+                                           b[2] - b[0], b[3] - b[1])
+                                    self.long_rect = self._snap_box(box)
+                                    self.long_edited = True
+                                    log("long box by hand rect=%s" % (self.long_rect,))
+                                else:
+                                    self.long_rect = self.long_prefill
+                            else:
+                                self.long_rect = self.long_prefill
+                            self.drag_mode = False
+                            self.need_render = True
+                            return 0
+                        if was_drag:
+                            b = self._bbox()
+                            if b and (b[2] - b[0]) >= 8 and (b[3] - b[1]) >= 8:
+                                self.sel = (b[0] + self.vx, b[1] + self.vy,
+                                            b[2] + self.vx, b[3] + self.vy)
+                                self.sel_kind = "drag"
+                                self.tb_hover = None
+                                self.need_render = True
+                                return 0
+                            # 太小的拖动：当作没画，留在选区层
+                            self.need_render = True
+                            return 0
+                        if self.hover_rect:
+                            self.sel = self.hover_rect
+                            self.sel_kind = "window"
+                            self.tb_hover = None
+                            self.need_render = True
+                            return 0
+                        # 既没拖动也没命中窗口：留在选区界面，别无声退出
+                        self.need_render = True
+                        return 0
+                    return 0
+                if msg == WM_KEYDOWN and wparam in (VK_SPACE, VK_RETURN,
+                                                     VK_UP, VK_DOWN):
+                    # 有选区：回车=复制，空格/↓=长截图↓，↑=长截图↑
+                    # 没选区：空格仍是老的「出预填长截图框」；长截图框已出时
+                    # 回车/空格=确认开截
+                    if self.long_rect:
+                        self._confirm_long()
+                    elif self.sel:
+                        if wparam == VK_RETURN:
+                            self.action = "copy_sel"
+                            user32.DestroyWindow(hwnd)
+                        elif not self.long_enabled:
+                            self._flash_hint(T("hint_long_off"))
+                        else:
+                            self._start_long_from_sel(
+                                -1 if wparam == VK_UP else 1)
+                    elif wparam == VK_SPACE:
+                        if self.long_enabled:
+                            self._prefill_long()
+                        else:
+                            self._flash_hint(T("hint_long_off"))
+                    return 0
+                if msg == WM_RBUTTONDOWN:
+                    self.cancel_capture()
+                    return 0
+                if msg == WM_KEYDOWN and wparam == VK_ESCAPE:
+                    if self.long_rect:
+                        self._cancel_long_pick()
+                        return 0
+                    self.cancel_capture()
+                    return 0
+
+            if msg == WM_DESTROY:
+                return 0
+
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        except Exception:
+            log("wndproc error:\n" + traceback.format_exc())
+            return 0
+
+    # ------------------------------------------------------------ 主循环
+    def _on_hotkey(self, hk_id):
+        if hk_id == 1:
+            self.start_capture()
+        elif hk_id == 2:
+            self.quit()
+
+    def loop(self):
+        msg = MSG()
+        while True:
+            got = False
+            while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+                got = True
+                # 线程消息（hwnd 为空）DispatchMessage 不会送达 WndProc，
+                # 热键就是这种消息，必须在这里自己处理。
+                if not msg.hwnd:
+                    if msg.message == WM_HOTKEY:
+                        self._on_hotkey(int(msg.wParam))
+                    continue
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+
+            # 截图窗口被销毁后收尾
+            if self.hwnd and not user32.IsWindow(self.hwnd):
+                self._on_window_closed()
+
+            # 长截图跑在 WndProc 之外，避免阻塞消息分发
+            if self.long_job and not self.hwnd:
+                job = self.long_job
+                self.long_job = None
+                self._run_long_capture(job)
+
+            # 渲染节流
+            if self.need_render and self.hwnd:
+                now = time.time()
+                if now - self.last_render >= 0.012:
+                    self.render()
+                    self.last_render = now
+                    self.need_render = False
+
+            # 提示条超时
+            if self.toast_hwnd and time.time() >= self.toast_deadline:
+                self._hide_toast()
+
+            if not got:
+                time.sleep(0.006)
+
+    def quit(self):
+        log("quit")
+        _mark_run_clean()          # 必须在 _exit 之前，否则每次都算异常退出
+        self._hide_toast()
+        self._remove_tray()
+        self._release_dib()
+        os._exit(0)
+
+    def run(self):
+        self.setup()
+        # 先看上次是否异常退出（此时 running.flag 还是上次留下的），再标记本次
+        prev_kind, prev_name = _last_run_abnormal(self.cfg)
+        _mark_run_start()
+        self.register_hotkeys()
+        self.setup_tray()
+        log("main loop start, tid=%s, lang=%s, dir=%s"
+            % (kernel32.GetCurrentThreadId(), LANG,
+               _safe_path(self.save_dir, probe=True)))
+        if not self.hotkey_snip:
+            self.show_toast(T("toast_no_hotkey"), 5)
+            log("no hotkey available")
+        else:
+            self.show_toast(T("toast_ready", hk=self.hotkey_label), 2.4)
+        if prev_kind == "crash":
+            self.show_toast(T("toast_prev_crash"), 4.5, level="warn")
+            self.cfg["diag_seen_crash"] = prev_name
+            save_config(self.cfg)
+        elif prev_kind == "kill":
+            self.show_toast(T("toast_prev_kill"), 4.5, level="warn")
+        if "--settings" in sys.argv:
+            self.open_settings()
+        self.loop()
+
+
+def _test_page(w, h):
+    """造一张「长网页」：每行都有唯一编号，拼错一行立刻对不上。"""
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    try:
+        f = _font(12)
+    except Exception:
+        f = ImageFont.load_default()
+    y, n = 0, 0
+    while y < h - 18:
+        n += 1
+        if n % 2 == 0:
+            d.rectangle([0, y, w, y + 13], fill=(246, 247, 250))
+        d.text((12, y), "row %04d  The quick brown fox jumps over 0123456789" % n,
+               font=f, fill=(32, 34, 38))
+        d.text((w - 96, y), "#%06d" % n, font=f, fill=(110, 112, 120))
+        y += 14
+    d.rectangle([0, 0, w - 1, h - 1], outline=(216, 216, 222))
+    return img
+
+
+class _FakePage(object):
+    """假窗口：一张超长页面 + 固定页头页脚，滚多少完全由 ppn 决定。"""
+
+    def __init__(self, page, vw, vh, header, footer, ppn=100, start=0,
+                 pane_w=0, right=None, pane_x=0):
+        self.page = page
+        self.vw, self.vh = vw, vh
+        self.header, self.footer = header, footer
+        self.pane_w = pane_w or 0          # >0 表示只有指定栏目会滚
+        self.pane_x = pane_x               # 滚动栏在窗口里的横坐标
+        self.right = right                 # 整窗静态背景/侧栏模板
+        self.ppn = ppn
+        self.max_off = max(0, page.height - vh)
+        self.off = max(0, min(self.max_off, start))
+        self.text = ""
+        self.key0 = None
+        self.first = True
+        self.last_move = time.time()
+        self.enter_after = 0
+        self.grabs = 0
+        self.scrolls = 0
+        self.prev_off = self.off
+        self.dir = 1              # 用户选的方向：+1 向下，-1 向上
+
+    def grab(self):
+        self.grabs += 1
+        if self.pane_w and self.right is not None:
+            # 多栏窗口：左边一栏在滚，右边完全不动
+            vp = self.right.copy()
+            vp.paste(self.page.crop((0, self.off, self.pane_w,
+                                     self.off + self.vh)), (self.pane_x, 0))
+        else:
+            vp = self.page.crop((0, self.off, self.vw, self.off + self.vh)).copy()
+        if self.header is not None:
+            vp.paste(self.header, (0, 0))
+        if self.footer is not None:
+            vp.paste(self.footer, (0, self.vh - self.footer.height))
+        return vp
+
+    def scroll(self, d, n):
+        self.scrolls += 1
+        before = self.prev_off = self.off
+        self.off = max(0, min(self.max_off, self.off + d * n * self.ppn))
+        if self.off != before:
+            self.last_move = time.time()
+
+    def status(self, text):
+        self.text = text
+
+    def ok(self):
+        return True
+
+    def sleep(self, sec):
+        pass
+
+    def poll(self):
+        # 第一次：模拟用户按下方向键（真机上由 poll() 读方向键边沿）
+        if self.first:
+            self.first = False
+            self.dir = 1 if (self.key0 or "down") == "down" else -1
+            return self.key0 or "down"
+        # 假窗口没有真人按键：滚到所选方向的尽头就当「用户按了 Enter」收工，
+        # 不这么做测试会原地空转（真机上这里等人按键，是有意的）
+        if self.dir > 0 and self.off >= self.max_off and self.max_off > 0:
+            return "enter"
+        if self.dir < 0 and self.off <= 0:
+            return "enter"
+        if self.enter_after and self.scrolls >= self.enter_after:
+            return "enter"
+        # 连续两次滚动都没挪动 = 这个窗口到这里就结束了
+        if self.scrolls >= 2 and self.off == self.prev_off:
+            return "enter"
+        return None
+
+
+def test_long():
+    """离线跑完整长截图流程：不注任何输入，纯算法验收。"""
+    W, VH = 900, 700
+    HDR, FTR = 72, 38
+    page = _test_page(W, 4200)
+    hdr = Image.new("RGB", (W, HDR), (46, 46, 50))
+    d = ImageDraw.Draw(hdr)
+    try:
+        f = _font(14)
+    except Exception:
+        f = ImageFont.load_default()
+    d.text((14, 22), "FIXED HEADER / tab bar / address bar", font=f,
+           fill=(228, 228, 234))
+    ftr = Image.new("RGB", (W, FTR), (38, 38, 42))
+    d = ImageDraw.Draw(ftr)
+    d.text((14, 10), "status bar  FIXED", font=f, fill=(210, 210, 216))
+    expect = page.crop((0, HDR, W, page.height - FTR))
+    # 长图末尾会把底部固定栏补回来（状态栏只出现一次）
+    expect_full = Image.new("RGB", (W, expect.height + FTR))
+    expect_full.paste(expect, (0, 0))
+    expect_full.paste(ftr, (0, expect.height))
+    expect = expect_full
+
+    # 每个用例自带期望图：从当前位置开始，期望就是对应那段切片，而非整页
+    def down_expect(start):
+        e = page.crop((0, start + HDR, W, page.height - FTR))
+        full = Image.new("RGB", (W, e.height + FTR))
+        full.paste(e, (0, 0)); full.paste(ftr, (0, e.height))
+        return full
+
+    cases = [
+        ("原生 一屏约 7 步", dict(ppn=100, start=0), True, down_expect(0), "down"),
+        ("慢滚轮 ppn=20", dict(ppn=20, start=0), True, down_expect(0), "down"),
+        ("细滚 ppn=48", dict(ppn=48, start=0), True, down_expect(0), "down"),
+        ("一格整屏 ppn=1200", dict(ppn=1200, start=0), False, None, "down"),
+        ("↓ 从中间开始", dict(ppn=100, start=1500), True, down_expect(1500), "down"),
+    ]
+    fail = 0
+    for name, kw, exact, exp, key in cases:
+        ad = _FakePage(page, W, VH, hdr, ftr, **kw)
+        ad.key0 = key
+        shot = LongShot(ad, W, VH)
+        shot.keep_limit = 0.5; shot.step_gap = 0
+        try:
+            out = shot.run()
+        except Exception:
+            log("test_long %s crashed:\n%s" % (name, traceback.format_exc()))
+            print("%-24s CRASH" % name)
+            fail += 1
+            continue
+        if not exact:
+            # 一格滚过整屏是物理上拼不了的，要求它认出来并拒绝拼出假图
+            ok = not shot.parts and shot.gaps >= 1
+            print("%-24s %s  parts=%d gaps=%d msg=%r"
+                  % (name, "OK " if ok else "BAD", len(shot.parts), shot.gaps,
+                     ad.text))
+            if not ok:
+                fail += 1
+            continue
+        if out is None:
+            print("%-24s no image (reason=%s)" % (name, shot.reason))
+            fail += 1
+            continue
+        if False:
+            # 一格滚过整屏是物理上拼不了的，要求它认出来并拒绝拼出假图
+            ok = not shot.parts and shot.gaps >= 1
+            print("%-24s %s  parts=%d gaps=%d msg=%r"
+                  % (name, "OK " if ok else "BAD", len(shot.parts), shot.gaps,
+                     ad.text))
+            if not ok:
+                fail += 1
+            continue
+        ok = out.size == exp.size
+        diff = None
+        if ok:
+            diff = ImageChops.difference(out, exp).getbbox()
+            ok = diff is None
+        print("%-24s %s  %s parts=%d gaps=%d px/notch=%.1f %s"
+              % (name, "OK " if ok else "BAD", out.size, len(shot.parts),
+                 shot.gaps, shot.px_per_notch,
+                 "" if ok else ("diff=%s" % (diff,))))
+        if not ok:
+            fail += 1
+            try:
+                out.save(os.path.join(
+                    APP_DIR, "test_fail_%s_%s.png" % (key, kw.get("ppn"))), "PNG")
+            except Exception:
+                pass
+    # 向上截图：从中间位置往上拼，结果应等于「页顶 ~ 当前视口底部」那段
+    UP_START = 2400
+    up_exp = page.crop((0, 0, W, UP_START + VH))
+    ad = _FakePage(page, W, VH, None, None, ppn=100, start=UP_START)
+    ad.key0 = "up"
+    shot = LongShot(ad, W, VH)
+    shot.keep_limit = 0.5; shot.step_gap = 0
+    out = shot.run()
+    ok = (shot.dir == -1 and out is not None and out.size == up_exp.size
+          and ImageChops.difference(out, up_exp).getbbox() is None)
+    print("%-24s %s  dir=%d size=%s gaps=%d"
+          % ("↑ 从中间往上", "OK " if ok else "BAD", shot.dir,
+             out.size if out else None, shot.gaps))
+    if not ok:
+        fail += 1
+
+    # 不滚的窗口：应该老老实实报「不响应自动滚动」，不能崩
+    ad = _FakePage(page, W, VH, hdr, ftr, ppn=0, start=0)
+    ad.enter_after = 2
+    shot = LongShot(ad, W, VH)
+    shot.keep_limit = 0.5; shot.step_gap = 0
+    out = shot.run()
+    ok = not shot.parts and ad.text in (T("long_noscroll"), T("long_edge_down"))
+    print("%-24s %s  msg=%r" % ("ppn=0 (不动)", "OK " if ok else "BAD", ad.text))
+    if not ok:
+        fail += 1
+
+    # 多栏窗口：只有左边 340px 那栏会滚（聊天类应用这种左右分栏）
+    PANE = 340
+    right = Image.new("RGB", (W, VH), (243, 244, 247))
+    d = ImageDraw.Draw(right)
+    d.rectangle([PANE, 0, W, VH], fill=(238, 240, 244))
+    d.text((PANE + 30, 40), "STATIC RIGHT PANEL", font=f, fill=(120, 124, 132))
+    for i in range(12):
+        d.rectangle([PANE + 20, 90 + i * 40, W - 20, 110 + i * 40],
+                    outline=(180, 184, 190))
+    page2 = _test_page(PANE, 4200)
+    exp2 = page2.crop((0, 0, PANE, 4200))
+    ad = _FakePage(page2, W, VH, None, None, ppn=100, start=0,
+                   pane_w=PANE, right=right)
+    shot = LongShot(ad, W, VH)
+    shot.keep_limit = 0.5; shot.step_gap = 0
+    out = shot.run()
+    ok = False
+    if out is not None and abs(out.size[0] - PANE) <= 8 and out.size[1] == exp2.height:
+        n = min(out.size[0], PANE)
+        ok = ImageChops.difference(out.crop((0, 0, n, out.size[1])),
+                                   exp2.crop((0, 0, n, exp2.height))).getbbox() is None
+    print("%-24s %s  size=%s parts=%d gaps=%d"
+          % ("多栏只滚左栏", "OK " if ok else "BAD",
+             out.size if out else None, len(shot.parts), shot.gaps))
+    if not ok:
+        fail += 1
+        if out:
+            out.save(os.path.join(APP_DIR, "test_fail_pane.png"), "PNG")
+            exp2.save(os.path.join(APP_DIR, "test_expect_pane.png"), "PNG")
+
+    # 自绘窗口回归：左侧静态导航 + 中间对话向上滚 + 150px 固定输入框。
+    # 识别只应使用活动对话区；输出则保留对话区完整宽度，不能切右侧正文。
+    NAV = 180
+    PANE = W - NAV
+    CHAT_FTR = 150
+    page3 = _test_page(PANE, 4200)
+    chrome = Image.new("RGB", (W, VH), (243, 244, 247))
+    d = ImageDraw.Draw(chrome)
+    d.rectangle([0, 0, NAV - 1, VH], fill=(238, 240, 244))
+    for i in range(10):
+        d.rectangle([18, 80 + i * 48, NAV - 18, 108 + i * 48],
+                    outline=(180, 184, 190))
+    chat_ftr = Image.new("RGB", (W, CHAT_FTR), (250, 250, 252))
+    d = ImageDraw.Draw(chat_ftr)
+    d.text((NAV + 30, 30), "FIXED CHAT INPUT", font=f, fill=(80, 84, 92))
+    ad = _FakePage(page3, W, VH, hdr, chat_ftr, ppn=100, start=UP_START,
+                   pane_w=PANE, right=chrome, pane_x=NAV)
+    ad.kind = "wheel"
+    ad.key0 = "up"
+    shot = LongShot(ad, W, VH)
+    shot.keep_limit = 0.5; shot.step_gap = 0
+    out = shot.run()
+    chat_exp = page3.crop((0, HDR, PANE, UP_START + VH - CHAT_FTR))
+    chat_full = Image.new("RGB", (PANE, chat_exp.height + CHAT_FTR))
+    chat_full.paste(chat_exp, (0, 0))
+    chat_full.paste(chat_ftr.crop((NAV, 0, W, CHAT_FTR)),
+                    (0, chat_exp.height))
+    ok = False
+    diff = None
+    if (out is not None and 0 <= shot.x0 <= NAV and shot.x1 == W
+            and out.size[1] == chat_full.height):
+        dx = NAV - shot.x0
+        got = out.crop((dx, 0, dx + PANE, out.size[1]))
+        diff = ImageChops.difference(got, chat_full).getbbox()
+        ok = diff is None
+    print("%-24s %s  size=%s parts=%d gaps=%d output=%d..%d diff=%s"
+          % ("自绘对话+固定输入框", "OK " if ok else "BAD",
+             out.size if out else None, len(shot.parts), shot.gaps,
+             shot.x0, shot.x1, diff))
+    if not ok:
+        fail += 1
+        if out:
+            out.save(os.path.join(APP_DIR, "test_fail_wheel_chat.png"), "PNG")
+            chat_full.save(os.path.join(APP_DIR, "test_expect_wheel_chat.png"), "PNG")
+
+    print("test_long: %d failed" % fail)
+    return 1 if fail else 0
+
+
+def selftest():
+    app = SnipApp()
+    app.setup()
+    app.register_hotkeys()
+    log("selftest hotkeys: snip=%s label=%s quit=%s lang=%s"
+        % (app.hotkey_snip, app.hotkey_label, app.hotkey_quit, LANG))
+
+    img = ImageGrab.grab(all_screens=True).convert("RGB")
+    log("selftest grab size=%s" % (img.size,))
+
+    os.makedirs(app.save_dir, exist_ok=True)
+    probe = img.crop((0, 0, min(320, img.size[0]), min(200, img.size[1])))
+    p = os.path.join(APP_DIR, "selftest.png")
+    probe.save(p, "PNG")
+    ok = copy_image_to_clipboard(probe)
+    log("selftest save ok, clipboard=%s, file=%s" % (ok, _safe_path(p)))
+    print("grab_size=%s clipboard=%s hotkey=%s lang=%s"
+          % (img.size, ok, app.hotkey_label, LANG))
+    app._release_dib()
+    return 0
+
+
+if __name__ == "__main__":
+    set_dpi_aware()
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
+    if "--test-long" in sys.argv:
+        sys.exit(test_long())
+    _install_crash_handlers()
+    _cfg = load_config()
+    if not _cfg.get("log_redacted_v"):
+        # 老版本写下的日志里有明文标题；升级后第一次启动就地洗掉
+        _changed = _migrate_legacy_log()
+        _cfg["log_redacted_v"] = 1
+        save_config(_cfg)
+        # 迁移函数自己会在文件末尾补一行标记，这里不再重复写
+    _boot_log_state(_cfg)
+    _lock = acquire_single_instance()
+    if _lock is None:
+        # 已有实例：把请求转给它
+        try:
+            old = user32.FindWindowW(SnipApp.CLS, SnipApp.WND_TRAY)
+            if old:
+                if "--settings" in sys.argv:
+                    user32.PostMessageW(old, WM_OPEN_SETTINGS, 0, 0)
+                else:
+                    user32.PostMessageW(old, WM_ALREADY_RUNNING, 0, 0)
+        except Exception:
+            pass
+        log("another instance is already running, notify and exit")
+        sys.exit(0)
+    try:
+        SnipApp().run()
+    except Exception:
+        # 这里不再单独写崩溃文件：raise 之后 sys.excepthook 会写，避免重复
+        log("fatal:\n" + traceback.format_exc())
+        raise

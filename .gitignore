@@ -1,0 +1,46 @@
+# ---------------------------------------------------------------- 构建产物
+# 本地 32 位便携 Python（约 45MB，绝不能进仓库）
+_py32/
+__pycache__/
+*.py[cod]
+*.pyd
+
+# PyInstaller
+build/*
+!build/SnipTool.spec
+dist/
+.pyi-build/
+*.manifest
+
+# ---------------------------------------------------------------- 运行时数据
+# 配置文件与日志是每个用户自己的，不进仓库
+config.json
+*.log
+running.flag
+crash-*.txt
+@AutomationLog.txt
+
+# ---------------------------------------------------------------- 调试痕迹
+# 根目录的调试图（界面留证、像素对照）全部忽略；
+# 只有图标源图和 assets/ 里的正式配图例外。
+/*.png
+!sniptool_icon.png
+!assets/
+assets/*
+!assets/*.png
+!assets/*.jpg
+!assets/*.gif
+*.bak
+*.bak-*
+*.orig
+
+# 端到端测试随手留下的包
+tests/e2e/*.zip
+
+# ---------------------------------------------------------------- 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store

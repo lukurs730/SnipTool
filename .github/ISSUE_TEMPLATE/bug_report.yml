@@ -1,0 +1,86 @@
+name: 问题反馈
+description: 截图不对、长截图拼接出错、界面异常
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先看一眼 [排错文档](https://github.com/lukurs730/SnipTool/blob/main/docs/TROUBLESHOOTING.md)，
+        热键冲突、杀软拦截、黑屏这几类那里都有答案。
+
+        **长截图问题请一定写清是哪个程序**（名称 + 版本），否则基本无法复现。
+
+  - type: input
+    id: version
+    attributes:
+      label: SnipTool 版本
+      description: 托盘右键 → 设置，或者看 exe 文件属性里的「详细信息」
+      placeholder: 1.9.3
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本与位数
+      description: Win+R 输入 `winver` 可以看版本
+      placeholder: Windows 11 23H2 / 64 位
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 出问题的环节
+      options:
+        - 长截图（拼接结果不对）
+        - 长截图（根本进不去 / 提示不可用）
+        - 普通截图（框选、整窗）
+        - 保存 / 复制到剪贴板
+        - 设置窗口
+        - 托盘 / 热键 / 启动
+        - 其它
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 现象
+      description: 实际看到什么？期望是什么？如果是长截图，说明是重复、缺失、黑线、错位中的哪一种
+      placeholder: |
+        向下长截图 Chrome，每段之间重复出现了书签栏，正文每段只剩三四行。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      value: |
+        1. 打开 …（程序名 + 版本）
+        2. 按 Ctrl+Alt+A，框选 …
+        3. 点「长截图 ↓」
+        4. 看到 …
+    validations:
+      required: true
+
+  - type: input
+    id: target
+    attributes:
+      label: 目标程序与缩放
+      description: 长截图出问题时填，包含显示缩放比例（100% / 125% / 150%）与是否多屏
+      placeholder: Chrome 138，125% 缩放，双屏
+
+  - type: checkboxes
+    id: diag
+    attributes:
+      label: 诊断包
+      description: |
+        托盘右键 → 设置… → 导出诊断报告…，桌面会生成一个 zip。
+        它默认脱敏（窗口标题是 `#3 len=18`，路径不含用户名），可以直接拖进这里。
+      options:
+        - label: 我已附上诊断包（或说明为什么没法附）
+        - label: 我确认附件里没有我不想公开的内容
+          required: true
