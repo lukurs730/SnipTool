@@ -221,8 +221,8 @@ def t_version(m):
     vp = os.path.join(os.path.dirname(find_snip()), "version_info.txt")
     with open(vp, encoding="utf-8") as f:
         text = f.read()
-    assert "1.9.3.0" in text, "version_info.txt 与 APP_VERSION 不一致"
-    assert m.APP_VERSION == "1.9.3.0"
+    assert m.APP_VERSION in text, "version_info.txt 与 APP_VERSION 不一致"
+    assert m.APP_VERSION.count(".") == 3
     return True
 
 

@@ -28,8 +28,8 @@ jobs:
       - name: 版本文件与 CHANGELOG 一致
         run: python tools/check_version.py
 
-      - name: 长截图算法回归
-        run: python snip.pyw --test-long
+      - name: 长截图引擎验收（对抗性用例）
+        run: python tests/offline/verify_adversarial.py
 
       - name: 设置窗口与长截图开关
         run: |

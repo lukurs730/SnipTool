@@ -65,7 +65,7 @@ def _data_path(name):
     return os.path.join(DATA_DIR, name)
 
 
-APP_VERSION = "1.9.3.0"
+APP_VERSION = "1.10.0.0"
 LOG_MAX_BYTES = 2 * 1024 * 1024        # 单文件上限，超了轮转
 LOG_KEEP = 3                            # snip.log / .1 / .2
 LOG_CHECK_EVERY = 64                    # 每写这么多次才 stat 一次
@@ -163,6 +163,8 @@ STRINGS = {
         "long_end_up": "已到顶 · 共 {h} px · 正在保存",
         "long_stopped": "已停止 · 共 {h} px · 正在保存",
         "long_noscroll": "这个控件没有响应滚动 · 只能保存当前这一屏",
+        "long_periodic": "页面没有滚动，或内容高度重复到无法确定位移 · 只能保存当前这一屏",
+        "toast_long_unverified": " · 有一段无法确认对齐，已在前面停下",
         "long_edge_up": "已经到顶了，上面没有更多内容 · 先保存当前这一屏",
         "long_edge_down": "已经到底了，下面没有更多内容 · 先保存当前这一屏",
         "long_flip_down": "已到顶 · 自动改为向下截取 · Esc 放弃",
@@ -1029,6 +1031,12 @@ WM_MOUSEWHEEL = 0x020A
 MOUSEEVENTF_WHEEL = 0x0800
 SB_LINEUP = 0
 SB_LINEDOWN = 1
+SB_THUMBPOSITION = 4
+SB_THUMBTRACK = 5
+SB_VERT = 1
+SIF_RANGE = 0x0001
+SIF_PAGE = 0x0002
+SIF_POS = 0x0004
 GWL_STYLE = -16
 WS_VSCROLL = 0x00200000
 WM_MOUSEMOVE = 0x0200
@@ -2290,170 +2298,655 @@ def find_scroll_target(rect, hwnd=None):
 
 
 class LongShot(object):
-    """滚动长截图：回车一下，自己从顶部滚到底，再把每屏拼成一张长图。
+    """长截图引擎 v2。
 
-    跟手机长截图一个思路——只让「应用自己的滚动条」动，不去模拟鼠标键盘：
-        * 滚动 = 向带 WS_VSCROLL 的控件发 WM_VSCROLL（等于拖它的滚动条）
-        * 抓帧 = BitBlt 那块控件区域
-        * 拼接 = 逐行指纹投票算位移，只贴新露出来的那几行
-    所以它能用在哪，取决于窗口有没有这个接口：记事本、资源管理器、各种
-    列表/日志窗口可以；Chromium 系（浏览器/WeGame/Electron）没有，会直接
-    说不支持，而不是硬滚。
+    与 v1 的根本区别：**位移不再靠猜，贴图前必须校验**。
 
-    它不碰 Win32：抓帧、滚动、提示条、按键全在 adapter 里，因此可以拿假
-    页面离线跑完整流程（--test-long）。
+      * 有滚动条（Win32）：读 GetScrollInfo 拿真实位置，必要时绝对定位；
+      * 没滚动条（浏览器 / Electron）：滚轮 + 「已标定值 ±40%」窗口内测量；
+      * 两条路都必须通过**重叠区校验**（≥90% 行吻合）才允许贴图。
+        校验不过就从基准帧重新量（继续滚、累计位移），再不行就停下并说明
+        原因——宁可少拼一段，也绝不产出错图。
+
+    已知位移之后，「哪些行没跟着滚」就是精确解：固定栏（工具栏/状态栏/
+    吸顶条）不再靠灰度或哈希去猜，两帧按已知偏移一对齐就分出来了。
 
     adapter 需要提供：
-        grab()          -> RGB Image / None
-        scroll(d, n)    -> 发 n 条滚动消息（+1 向下）
-        start position  -> 用户当前视口，不跳顶/底
-        status(text)    -> 更新提示条
-        poll()          -> None / 'enter' / 'esc'
-        sleep(sec)
+        grab() -> RGB Image / None
+        scroll(d, n)
+        status(text) / poll() / sleep(sec)
+        pos() -> int | None     滚动条位置（单位数），没有滚动条返回 None
+        seek(units) -> bool     绝对定位（可选，没有就退化成逐格滚）
     """
 
     def __init__(self, ad, w, h, exact=False, direction=0, auto_save=False):
         self.ad = ad
         self.w, self.h = w, h
-        # exact=True：这块矩形是用户自己框的，框里不再去猜固定栏。
-        # 由用户框出来的边界，比任何启发式都可靠；猜只用于「用户直接
-        # 接受了预填框」的路径。
+        # exact 现在只影响「提示文案」：固定栏一律按实测剔除，不再区分
+        # 用户手框还是预填框——边界靠用户，固定栏靠已知位移，都不需要猜。
         self.exact = exact
-        # direction：工具条点了 ↓/↑ 就直接开滚，不再等方向键。
-        # auto_save：滚完立刻出图保存，不再等第二次回车（方案 B）。
         self.start_dir = direction
         self.auto_save = auto_save
-        self.anchor = None        # 第一帧整图（拼装的锚点）
-        self.parts = []           # 页序条带：向下追加，向上前插
-        self.dir = 0              # +1 向下，-1 向上
-        # 输出范围与识别范围分离：输出绝不能因识别算法而切断正文；
-        # 识别则只看真正滚动的栏目，避开静态导航/预览面板。
-        self.x0, self.x1 = 0, w   # 最终长图的横向输出范围
-        self.mx0, self.mx1 = 0, w # 行指纹、位移复核、固定栏检测范围
-        self.pane_tries = 0
-        self.st = 0               # 顶部固定栏高度
-        self.sb = 0               # 底部固定栏高度
-        self.fixed_locked = False
-        self.base_img = None
-        self.base_sig = None
-        self.px_per_notch = 90.0  # 一格滚轮推多少像素（自动校准）
-        self.calibrated = False
-        self.sent = 0             # 本步已发格数，用于校准
-        self.short_steps = 0      # 连续「短步」次数
-        self.gaps = 0             # 接不上的次数
+
+        self.anchor_img = None
+        self.anchor_st = 0
+        self.anchor_sb = 0
+        self.parts = []            # 新内容条带（按抓取顺序）
+        self.footer_img = None     # 底部固定栏，拼完补一次
+        self.dir = 0
         self.reason = ""
         self.limit = False
+        self.gaps = 0
         self.total = 0
-        self.mode = "pick"
+        self.st = 0
+        self.sb = 0
+        self.x0, self.x1 = 0, w
+        self._mask_any = [False] * w     # 任何一步里变过的列
+        self._mask_all = [True] * w      # 每一步都变过的列
+        self._shifts = []
+        self._steps = 0
+        self._panel_votes = [0] * w      # 每一列被判定为「静态面板」的步数
+        self._end_after_commit = False
+        self._last_commit = None
+        self._base_img = None
+        self._last_x0, self._last_x1 = 0, w
+        self.px_per_notch = 0.0    # 0 = 还没标定
+        self.unit_px = 0.0         # 滚动条 1 单位 = 多少像素（0 = 未标定）
+        self.keep_limit = 240.0
+        self.step_gap = 0.35
+        self.max_notches = 8       # 累计这么多还量不出来就认输
         self.max_rows = min(12000, max(1500, 24000000 // max(1, w)))
-        self.coarse_tries = 0
-        self._flip_tried = False  # 起手就到边时，是否已经换过方向
-        self.keep_limit = 240.0   # 滚完之后等 Enter/Esc 的最长时间
-        self.step_ratio = 0.28    # 每段只走视口的 28%（留足重叠，也更慢更稳）
-        self.step_gap = 0.35      # 每拼一段歇 0.35s，避免「一路狂滚」看不清
         self._t0 = 0.0
-        self._last_status = 0.0
         self._last_text = ""
-        self._commit_at = 0.0
+        self._last_status = 0.0
+        self._flip_tried = False
 
-    # -------------------------------------------------- 小工具
-    def _sig(self, img):
-        return _row_sigs(img, self.mx0 + 4,
-                         max(self.mx0 + 84, self.mx1 - 26))
-
-    def _find_pane(self, a, b):
-        """找出两帧之间真正在滚动的那一栏，仅供识别使用。
-
-        窗口不是一整块：左边是静态导航、中间内容才滚动。整窗行
-        指纹会对不上，所以必须圈出活动区。自绘窗口的输出右边界仍保留到
-        窗口边缘：文字稀疏时活动区右界可能偏小，绝不能据此切断正文。
-        """
-        w = self.w
-        try:
-            col = ImageChops.difference(a, b).convert("L").resize(
-                (w, 1), _BOX)
-            vals = col.tobytes()
-        except Exception:
-            return
-        thr = 6                      # 该列平均差异超过 ~2.3% 才算在动
-        runs, start, gap = [], None, 0
-        for x, v in enumerate(vals):
-            if v > thr:
-                if start is None:
-                    start = x
-                gap = 0
-            elif start is not None:
-                gap += 1
-                if gap > 16:         # 容忍栏内少量静态列（空白、分隔线）
-                    runs.append((start, x - gap))
-                    start = None
-        if start is not None:
-            runs.append((start, w - 1))
-        if not runs:
-            return
-        x0, x1 = max(runs, key=lambda r: r[1] - r[0])
-        if (x1 - x0) < max(140, int(w * 0.18)) or (x1 - x0) >= int(w * 0.95):
-            return                   # 太窄不可信 / 几乎整窗，就按整窗处理
-        self.mx0, self.mx1 = max(0, x0 - 2), min(w, x1 + 3)
-        if getattr(self.ad, "kind", "") == "wheel":
-            # 左侧静态导航可以排除，但活动区往往从「第一个文字像素」才
-            # 开始，需多留 24px 正文边距；右侧一律保留到窗口边缘。
-            self.x0, self.x1 = max(0, self.mx0 - 24), w
-        else:
-            # 原生多栏控件沿用旧行为：识别与输出都限定在滚动栏内。
-            self.x0, self.x1 = self.mx0, self.mx1
-        self.base_sig = self._sig(self.base_img)
-        log("long measure pane x=%d..%d output=%d..%d (w=%d)"
-            % (self.mx0, self.mx1, self.x0, self.x1, w))
-
-    def _ndiff(self, sa, sb):
-        n = 0
-        for x, y in zip(sa, sb):
-            if x != y:
-                n += 1
-                if n > 2:
-                    break
-        return n
-
+    # ------------------------------------------------------------ 提示条
     def _say(self, key, force=False, **kw):
+        text = T(key, **kw)
         now = time.time()
-        if not force and now - self._last_status < 0.2:
+        if (not force and text == self._last_text
+                and now - self._last_status < 0.4):
             return
-        try:
-            text = T(key, **kw)
-        except Exception:
-            text = T(key)
-        if text == self._last_text and not force:
-            return
-        self._last_status = now
-        self._last_text = text
+        self._last_text, self._last_status = text, now
         try:
             self.ad.status(text)
         except Exception:
             pass
 
+    # ------------------------------------------------------------ 抓帧
     def _grab(self):
         try:
-            return self.ad.grab()
+            img = self.ad.grab()
         except Exception:
             log("long grab error:\n" + traceback.format_exc())
             return None
+        if img is None or img.size != (self.w, self.h):
+            return None
+        return img
 
-    # -------------------------------------------------- 主流程
-    def run(self):
-        self._t0 = self._commit_at = time.time()
-        log("long shot start w=%d h=%d (waiting for direction)" % (self.w, self.h))
+    def _settle(self, tries=6):
+        """抓到「连续两帧完全一致」为止：滚动动画的中间帧是混合画面，
+        拿它去比对会把位移算错，而且校验也发现不了（拖影照样能匹配）。"""
+        prev = None
+        for _ in range(tries):
+            cur = self._grab()
+            if cur is None:
+                self.ad.sleep(0.05)
+                continue
+            if prev is not None and \
+                    ImageChops.difference(prev, cur).getbbox() is None:
+                return cur
+            prev = cur
+            self.ad.sleep(0.05)
+        return prev
 
-        # 空格只是进入待命：弹提示条，绝不自动滚。方向由用户按 ↓/↑ 决定。
-        # 工具条进来时方向已经定了（start_dir），直接开滚。
-        self.mode = "pick"
-        direction = self.start_dir
-        if direction:
-            log("long direction preset: %s" % direction)
+    def _sig(self, img, x0, x1):
+        return _row_sigs(img, x0, x1)
+
+    def _pos(self):
+        try:
+            return self.ad.pos()
+        except AttributeError:
+            return None
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------ 活动列
+    def _active_mask(self, a_img, b_img):
+        """两帧之间「这一列真的变了」的布尔表；两帧完全一样时返回 None。"""
+        try:
+            if ImageChops.difference(a_img, b_img).getbbox() is None:
+                return None
+            g = ImageChops.difference(a_img, b_img).convert("L")
+            g = g.point(lambda v: 255 if v > 8 else 0)
+            col = g.resize((self.w, 1), Image.BOX)
+            px = col.load()
+            # 阈值 10 ≈ 4% 的行发生变化：稀疏标记（图标、圆点）也能被认出来，
+            # 而静态面板里的小动画（时钟、进度条）仍然够不着。
+            return [px[x, 0] > 10 for x in range(self.w)]
+        except Exception:
+            return [True] * self.w
+
+    @staticmethod
+    def _close_gaps(mask, gap=40):
+        """把 gap 以内的空隙补上：内容里的稀疏标记（图标、圆点）不算「没变化」。"""
+        out = list(mask)
+        n = len(out)
+        i = 0
+        while i < n:
+            if out[i]:
+                i += 1
+                continue
+            j = i
+            while j < n and not out[j]:
+                j += 1
+            if i > 0 and j < n and (j - i) <= gap:
+                for k in range(i, j):
+                    out[k] = True
+            i = j
+        return out
+
+    @staticmethod
+    def _longest_run(mask):
+        best, best_len, run = 0, 0, -1
+        for x, v in enumerate(mask):
+            if v:
+                if run < 0:
+                    run = x
+            elif run >= 0:
+                if x - run > best_len:
+                    best_len, best = x - run, run
+                run = -1
+        if run >= 0 and len(mask) - run > best_len:
+            best_len, best = len(mask) - run, run
+        return best, best_len
+
+    def _active_ranges(self, mask, k=3):
+        """由活动列推出本次**测量**用的横向范围（最多 k 个，按长度降序）。
+
+        画面里可能同时有好几段在变：真正在滚的那一栏 + 每帧都变的浮层
+        （时间戳、输入中提示）。只取最长的一段可能正好选中浮层，
+        所以把候选都留着，让调用方挑第一个能量出位移的。
+        """
+        if mask is None or not any(mask):
+            return []
+        closed = self._close_gaps(mask)
+        runs = []
+        run = -1
+        for x, v in enumerate(closed):
+            if v:
+                if run < 0:
+                    run = x
+            elif run >= 0:
+                runs.append((run, x))
+                run = -1
+        if run >= 0:
+            runs.append((run, len(closed)))
+        runs = [r for r in runs if r[1] - r[0] >= 24]
+        if not runs:
+            return [(0, self.w)]
+        runs.sort(key=lambda t: t[0] - t[1])
+        return [(max(0, a - 2), min(self.w, b + 2)) for a, b in runs[:k]]
+
+    def _active_x(self, mask):
+        """由活动列推出本次**测量**用的横向范围。
+
+        测量必须在真正在滚的那一栏里做：把静态侧栏算进去，重叠区校验率
+        会被拉到 0。输出范围不在这里决定——见 build()，那里用多步累积的
+        证据判断，避免「这一步恰好周期对齐」时把正文裁掉。
+        """
+        if mask is None:
+            return None
+        closed = self._close_gaps(mask)
+        best, best_len = self._longest_run(closed)
+        if best_len < 24:
+            return 0, self.w
+        return max(0, best - 2), min(self.w, best + best_len + 2)
+
+    # ------------------------------------------------------------ 已知位移下的分类与校验
+    @staticmethod
+    def _content(up, down, y, s):
+        """up 的第 y 行是否等于 down 的第 y+s 行（内容跟着滚了 s）。"""
+        return y + s < len(up) and up[y] == down[y + s]
+
+    def _split_fixed(self, up, down, s):
+        """按已知位移把两帧切成：顶部固定栏 st / 底部固定栏 sb。
+
+        判据是「这一行既没跟着滚（up[y]==down[y]），又不是内容
+        （up[y]!=down[y+s]）」。内容本身重复时两个条件可能同时成立，
+        此时按内容处理——宁可少剔一行，也不要把正文当固定栏切掉。
+        """
+        n = len(up)
+        st = 0
+        while st < n - s and up[st] == down[st] \
+                and not self._content(up, down, st, s):
+            st += 1
+        sb = 0
+        while sb < n - s - st and up[n - 1 - sb] == down[n - 1 - sb] \
+                and not self._content(up, down, n - 1 - sb, s):
+            sb += 1
+        # 太短的「不动」几乎一定是误判（正文里碰巧对齐的几行），按固定栏
+        # 处理会白白吃掉内容；真实的工具栏/状态栏都在十几行以上。
+        if st < 12:
+            st = 0
+        if sb < 12:
+            sb = 0
+        return st, sb
+
+    def _verify(self, up, down, s, st, sb):
+        """重叠区里有多少比例的行真的对上了。"""
+        n = len(up)
+        lo, hi = st, n - sb - s
+        if hi - lo < 12:
+            return 0.0
+        ok = 0
+        for y in range(lo, hi):
+            if up[y] == down[y + s]:
+                ok += 1
+        return ok / float(hi - lo)
+
+    # ------------------------------------------------------------ 测量
+    def _vote(self, up, down, lo, hi):
+        """逐行签名投票：up[y] == down[v] 记 s = v - y。"""
+        pos_d = {}
+        for y, sg in enumerate(down):
+            pos_d.setdefault(sg, []).append(y)
+        votes = {}
+        for y in range(0, len(up), 2):
+            cands = pos_d.get(up[y])
+            if not cands or len(cands) > 60:
+                continue
+            for v in cands:
+                s = v - y
+                if lo <= s <= hi:
+                    votes[s] = votes.get(s, 0) + 1
+        if not votes:
+            return []
+        return sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+
+    def _measure_cands(self, up, down, expect, wide=False):
+        """在 expect 附近量位移，返回**所有通过校验**的候选（升序）。
+
+        周期内容下会有好几个候选都能 100% 校验通过（真实位移、真实位移 ±k 个
+        周期），所以这里不能只留一个——选哪个要靠调用方结合「页面是不是
+        到底了」来定。
+        """
+        n = len(up)
+        if wide:
+            lo, hi = 2, max(3, n - 24)
+        elif self.px_per_notch > 0 and expect > 0:
+            lo = max(2, int(expect * 0.6) - 2)
+            hi = min(n - 24, int(expect * 1.4) + 4)
+            if hi <= lo:
+                lo, hi = 2, max(3, n - 24)
         else:
+            lo, hi = 2, max(3, n - 24)
+        out = []
+        for s, _votes in self._vote(up, down, lo, hi):
+            for cand in (s - 1, s, s + 1):
+                if cand < 2 or cand > n - 24 or cand in out:
+                    continue
+                if self._sharp(up, down, cand):
+                    out.append(cand)
+        return sorted(out)
+
+    def _sharp(self, up, down, cand):
+        """候选必须「锐利」：它的吻合率要明显高于 ±3px 处的吻合率。
+
+        内容偏均匀（大片空白、纯色块）时，邻近位移都能达到 0.9 以上，
+        这时任何候选都不可信——宁可判为量不出来，也不能拿它去贴图。
+        """
+        n = len(up)
+        st, sb = self._split_fixed(up, down, cand)
+        base = self._verify(up, down, cand, st, sb)
+        if base < 0.9:
+            return False
+        for other in (cand - 3, cand + 3):
+            if other < 2 or other > n - 24:
+                continue
+            st2, sb2 = self._split_fixed(up, down, other)
+            if self._verify(up, down, other, st2, sb2) > base - 0.05:
+                return False
+        return True
+
+    def _probe_end(self, ref_img, d):
+        """探一格看页面还能不能动。返回 (是否到底, 滚了几格)。
+
+        这是判断「最后一步是不是被夹住」的唯一办法：被夹住时真实位移远小于
+        预期，而像素上它和「完整一步 + 周期混叠」完全一样，量不出来。
+        """
+        self.ad.scroll(d, 1)
+        self.ad.sleep(self.step_gap)
+        nxt = self._settle(tries=2)
+        if nxt is None:
+            return True, 1
+        return self._active_mask(ref_img, nxt) is None, 1
+
+    # ------------------------------------------------------------ 提交
+    def _commit(self, cur, s, st, sb, d):
+        h = self.h
+        if d > 0:
+            strip = cur.crop((0, h - sb - s, self.w, h - sb))
+        else:
+            strip = cur.crop((0, st, self.w, st + s))
+        first = not self.parts
+        self._last_commit = dict(cur=cur, base=self._base_img, s=s, d=d,
+                                 x0=self._last_x0, x1=self._last_x1)
+        self.parts.append(strip)
+        if first:
+            # 首帧能进长图的只有中间正文，固定栏不算进总高度
+            self.anchor_st, self.anchor_sb = st, sb
+            self.total = max(1, (h - st - sb)) + s
+        else:
+            self.total += s
+        self.st, self.sb = st, sb
+        if sb >= 6:
+            self.footer_img = cur.crop((0, h - sb, self.w, h))
+
+    # ------------------------------------------------------------ 主循环
+    def _step_px(self):
+        ch = max(60, self.h - self.st - self.sb)
+        return max(40, int(ch * 0.5))
+
+    def auto(self, d):
+        self.dir = d
+        base_img = self.anchor_img
+        base_pos = self._pos()
+        notches = 0
+        if d > 0:
+            self._say("long_auto", h=self.total, n=1, force=True)
+        else:
+            self._say("long_auto_up", h=self.total, n=1, force=True)
+
+        while True:
+            if time.time() - self._t0 > 600:
+                self.reason = "timeout"
+                break
+            ev = self.ad.poll()
+            if ev == "esc":
+                self.reason = "esc"
+                break
+            if ev == "enter":
+                self.reason = "stopped"
+                break
+            if self.total >= self.max_rows:
+                self.limit = True
+                break
+
+            # ---- 发滚动：能绝对定位就定位，否则逐格滚
+            step = self._step_px()
+            pos_before = self._pos()
+            if (pos_before is not None and base_pos is not None
+                    and self.unit_px > 0 and hasattr(self.ad, "seek")):
+                units = max(1, int(round(step / self.unit_px)))
+                target = pos_before + (units if d > 0 else -units)
+                try:
+                    self.ad.seek(target)
+                except Exception:
+                    self.ad.scroll(d, units)
+                notches += units
+            else:
+                n = max(1, min(3, int(round(
+                    step / max(1.0, self.px_per_notch or 100.0)))))
+                self.ad.scroll(d, n)
+                notches += n
+            self.ad.sleep(self.step_gap)
+
+            cur = self._settle()
+            if cur is None:
+                self.reason = "noframe"
+                break
+
+            mask = self._active_mask(base_img, cur)
+            ranges = self._active_ranges(mask)
+            pos = self._pos()
+            if not ranges:
+                # 两帧一模一样：要么没滚动，要么正好滚了一个内容周期
+                if pos is not None and pos_before is not None \
+                        and pos == pos_before:
+                    self.reason = "end"
+                    break
+                if notches >= self.max_notches:
+                    self.reason = "periodic" if not self.parts else "end"
+                    break
+                continue
+            # 固定栏（工具栏/状态栏）用**整宽**行签名判定：只看测量范围的话，
+            # 范围里恰好周期对齐的几行正文会被误当成固定栏，白白吃掉顶部内容。
+            bfull = self._sig(base_img, 0, self.w)
+            cfull = self._sig(cur, 0, self.w)
+            fup, fdown = (cfull, bfull) if d > 0 else (bfull, cfull)
+
+            probe_moved = 0
+            at_end = False
+            if self.px_per_notch > 0:
+                at_end, probe_moved = self._probe_end(cur, d)
+            expect = notches * (self.px_per_notch or 100.0)
+
+            best = None            # (score, shift, x0, x1)
+            ambiguous_end = False
+            for (rx0, rx1) in ranges:
+                bs = self._sig(base_img, rx0, rx1)
+                cs = self._sig(cur, rx0, rx1)
+                up, down = (cs, bs) if d > 0 else (bs, cs)
+                rich = len(set(bs))          # 区间内容越丰富，量出来的越可信
+                # 有滚动条真值：先按预测位移校验
+                if pos is not None and base_pos is not None \
+                        and self.unit_px > 0:
+                    guess = int(round(abs(pos - base_pos) * self.unit_px))
+                    if 2 <= guess <= self.h - 24:
+                        st, sb = self._split_fixed(fup, fdown, guess)
+                        if self._verify(up, down, guess, st, sb) >= 0.9:
+                            best = (0, -rich, guess, rx0, rx1)
+                            break
+                cands = self._measure_cands(up, down, expect)
+                if not cands:
+                    cands = self._measure_cands(up, down, 0.0, wide=True)
+                if not cands:
+                    continue
+                if self.px_per_notch <= 0:
+                    # 还没标定：预期不可信，混叠候选总是更大，取最小
+                    cand = (cands[0], cands[0])
+                elif at_end:
+                    if len(cands) > 1:
+                        # 最后一步有歧义（被夹住 vs 完整一步的混叠），像素上
+                        # 区分不了：这个区间不可用，看别的区间有没有确定答案
+                        ambiguous_end = True
+                        continue
+                    cand = (cands[0], 0)
+                else:
+                    band_lo, band_hi = expect * 0.75, expect * 1.25
+                    in_band = [c for c in cands
+                               if band_lo <= c <= band_hi]
+                    if not in_band:
+                        continue
+                    c0 = min(in_band, key=lambda c: abs(c - expect))
+                    cand = (c0, abs(c0 - expect))
+                score = (cand[1], -rich)
+                if best is None or score < best[:2]:
+                    best = (cand[1], -rich, cand[0], rx0, rx1)
+            if best is None:
+                if ambiguous_end:
+                    # 页面到底、且没有哪个区间能给出确定答案：宁可少拼这一段
+                    self.gaps += 1
+                    self.reason = "end"
+                    log("long last step ambiguous expect=%.1f" % expect)
+                    break
+                shift = 0
+            else:
+                shift, x0, x1 = best[2], best[3], best[4]
+            if not shift:
+                if notches >= self.max_notches or \
+                        notches * (self.px_per_notch or 100.0) > self.h * 0.85:
+                    self.gaps += 1
+                    self.reason = "unverified"
+                    log("long unverified notches=%d px/notch=%.1f"
+                        % (notches, self.px_per_notch))
+                    break
+                continue
+
+            st, sb = self._split_fixed(fup, fdown, shift)
+            self._base_img = base_img
+            self._last_x0, self._last_x1 = x0, x1
+            # 累积「哪些列变过」的证据，build() 用它决定要不要裁掉静态侧栏
+            self._steps += 1
+            self._shifts.append(shift)
+            for x in range(self.w):
+                if mask[x]:
+                    self._mask_any[x] = True
+                else:
+                    self._mask_all[x] = False
+            pm = self._panel_mask(*( (cur, base_img) if d > 0
+                                   else (base_img, cur) ), shift)
+            if pm:
+                for x in range(self.w):
+                    if pm[x]:
+                        self._panel_votes[x] += 1
+            if self.px_per_notch <= 0 and notches > 0:
+                self.px_per_notch = float(shift) / notches
+                log("long calibrated px/notch=%.1f" % self.px_per_notch)
+            if (pos is not None and base_pos is not None
+                    and self.unit_px <= 0 and pos != base_pos):
+                self.unit_px = float(shift) / abs(pos - base_pos)
+                log("long calibrated unit_px=%.2f" % self.unit_px)
+            self._commit(cur, shift, st, sb, d)
+            log("long +%d px total=%d st=%d sb=%d" % (shift, self.total,
+                                                      st, sb))
+            base_img = cur
+            base_pos = pos
+            # 探测时已经多滚了几格，下一次预期要把它们算进去
+            notches = probe_moved
+            if self._end_after_commit:
+                self.reason = "end"
+                break
+            key = "long_auto" if d > 0 else "long_auto_up"
+            self._say(key, h=self.total, n=len(self.parts) + 1)
+
+        if self.reason in ("end", "unverified", "periodic"):
+            self._say("long_end" if d > 0 else "long_end_up",
+                      h=self.total, force=True)
+        elif self.reason == "stopped":
+            self._say("long_stopped", h=self.total, force=True)
+
+    # ------------------------------------------------------------ 出图
+    def _panel_mask(self, up_img, down_img, s):
+        """哪些列是「静态面板」：既不跟着内容滚（up[y] != down[y+s]），
+        自己也不变（up[y] == down[y]）。这是已知位移下的精确判据，
+        比「哪些列变了」可靠——周期对齐时正文也会看起来不变。"""
+        w, h = self.w, self.h
+        if s <= 0 or s >= h - 8:
+            return None
+        try:
+            a = up_img.crop((0, 0, w, h - s))
+            b = down_img.crop((0, s, w, h))
+            dc = ImageChops.difference(a, b).convert("L")
+            dc = dc.point(lambda v: 255 if v > 8 else 0)
+            ds = ImageChops.difference(up_img, down_img).convert("L")
+            ds = ds.point(lambda v: 255 if v > 8 else 0)
+            cc = dc.resize((w, 1), Image.BOX).load()
+            cs = ds.resize((w, 1), Image.BOX).load()
+            # 面板 = 自己几乎不变（<10% 的行不同）+ 按位移对不上（>2% 的行不同）
+            #        + 对不上的比例明显高于自身变化。
+            # 大片纯色的面板在任何位移下都「对得上」，所以不能要求高比例；
+            # 空白边距两边都是 0，不会被误判；真实正文则是「自己变、按位移对得上」。
+            return [cs[x, 0] <= 26 and cc[x, 0] >= 6 and cc[x, 0] > cs[x, 0] * 2
+                    for x in range(w)]
+        except Exception:
+            return None
+
+    def _final_x(self):
+        """出图横向范围。
+
+        判据用「已知位移」下的精确结论：某几列每一步都既不跟着内容滚、
+        自己也不变，就是静态面板。面板不一定顶到窗口边缘，所以再沿着
+        「从未变过的列」把它延伸到边缘，然后整段裁掉。
+        中间出现面板、或证据不足，就保持用户框的整宽。
+        """
+        if self._steps < 2:
+            return 0, self.w
+        panel = [v >= self._steps for v in self._panel_votes]
+        if sum(1 for v in panel if v) < max(16, int(self.w * 0.15)):
+            return 0, self.w
+        never = [not v for v in self._mask_any]
+
+        def extend_left(x):
+            while x > 0 and never[x - 1]:
+                x -= 1
+            return x
+
+        def extend_right(x):
+            while x < self.w and never[x]:
+                x += 1
+            return x
+
+        # 找出所有面板区间，只认贴边的（左侧或右侧）
+        runs = []
+        x = 0
+        while x < self.w:
+            if panel[x]:
+                y = x
+                while y < self.w and panel[y]:
+                    y += 1
+                runs.append((x, y))
+                x = y
+            else:
+                x += 1
+        left = 0
+        right = self.w
+        for (a, b) in runs:
+            if extend_left(a) == 0:
+                left = max(left, b)
+            if extend_right(b) == self.w:
+                # 面板内侧常留一条纯色窄边（判据认不出它是面板），
+                # 向内再收最多 24px，避免这条静态窄边在长图里逐段重复
+                inner, k = a, 0
+                while inner > 0 and never[inner - 1] and k < 24:
+                    inner -= 1
+                    k += 1
+                right = min(right, inner)
+        if left == 0 and right == self.w:
+            return 0, self.w
+        if (right - left) < int(self.w * 0.3):
+            return 0, self.w
+        return max(0, left - 2), min(self.w, right + 2)
+
+    def build(self):
+        if self.anchor_img is None:
+            return None
+        self.x0, self.x1 = self._final_x()
+        a = self.anchor_img.crop((self.x0, self.anchor_st, self.x1,
+                                  self.h - self.anchor_sb))
+        strips = list(self.parts)
+        if self.dir < 0:
+            strips.reverse()
+        if self.x0 or self.x1 != self.w:
+            strips = [p.crop((self.x0, 0, self.x1, p.height)) for p in strips]
+        pieces = ([a] + strips) if self.dir >= 0 else (strips + [a])
+        height = sum(p.height for p in pieces)
+        foot = None
+        if self.footer_img is not None:
+            foot = self.footer_img
+            if self.x0 or self.x1 != self.w:
+                foot = foot.crop((self.x0, 0, self.x1, foot.height))
+            height += foot.height
+        out = Image.new("RGB", (self.x1 - self.x0, max(1, height)),
+                        (255, 255, 255))
+        y = 0
+        for p in pieces:
+            out.paste(p, (0, y))
+            y += p.height
+        if foot is not None:
+            out.paste(foot, (0, y))
+        return out
+
+    # ------------------------------------------------------------ 入口
+    def run(self):
+        self._t0 = time.time()
+        direction = self.start_dir
+        if not direction:
             self._say("long_pick", force=True)
             while True:
-                if time.time() - self._t0 > 60:      # 待命一分钟后没人操作就退出
+                if time.time() - self._t0 > 60:
                     self.reason = "timeout"
                     return None
                 ev = self.ad.poll()
@@ -2463,494 +2956,51 @@ class LongShot(object):
                 if ev in ("down", "up"):
                     direction = 1 if ev == "down" else -1
                     break
-                # 待命期间不抓帧：没在滚的时候截屏纯属浪费 CPU
                 self.ad.sleep(0.02)
-            log("long direction chosen: %s" % direction)
 
-        # 从用户当前看到的位置开始：不跳顶也不跳底。
-        # 若画面还在动（平滑滚动有惯性），等它停稳再取第一帧，
-        # 否则第一帧取在半路上，第一次比对就会算出一个「跨了整屏」的位移
-        first = self._grab()
-        for _ in range(25):
-            self.ad.sleep(0.06)
-            nxt = self._grab()
-            if nxt is None:
-                continue
-            if first is not None and ImageChops.difference(first, nxt).getbbox() is None:
-                first = nxt
-                break
-            first = nxt
+        first = self._settle()
         if first is None:
             self.reason = "noframe"
             return None
-        self.anchor = first
-        self.base_img = first
-        self.base_sig = self._sig(first)
-        self.total = self.h
-        self._t0 = self._commit_at = time.time()
+        self.anchor_img = first
+        self.total = max(1, self.h - self.anchor_st - self.anchor_sb)
+        self._t0 = time.time()
 
         self.auto(direction)
         if self.reason == "esc":
             return None
-        if not self.parts and self.reason == "edge" and not self._flip_tried:
-            # 一段都没拼上就到边：最常见的原因是「上一次长截图把页面停在了
-            # 这一头」，用户紧接着又从同一头进来。此时直接换方向再试一次，
-            # 比让他 Esc 退出、重新框选、再按另一个方向省事得多。
+        if not self.parts and self.reason in ("end", "periodic") \
+                and not self._flip_tried:
             other = -direction
             self._flip_tried = True
             self.reason = ""
-            log("long edge at start, flip to dir=%s" % other)
             self._say("long_flip_down" if other > 0 else "long_flip_up",
                       force=True)
-            self.ad.sleep(0.7)   # 让「已到顶，改为向下」先露一下脸
+            self.ad.sleep(0.7)
             self.auto(other)
             if self.reason == "esc":
                 return None
-            if not self.parts and self.reason == "edge":
-                # 两个方向都一步不动：这不是「到顶/到底」，是窗口根本不响应
-                self.reason = "noscroll"
-                log("long no movement in both directions")
         if not self.parts:
-            # 一段都没拼上：也别让用户白跑——首帧总是有的，交给确认态，
-            # 用户可保存当前这一屏或 Esc 放弃，并说明为什么没拼出长图
-            if self.reason == "edge":
-                self._say("long_edge_up" if direction < 0 else "long_edge_down",
-                          force=True)
-            else:
-                self._say("long_noscroll", force=True)
-            log("long no parts, offering single frame (reason=%s gaps=%d)"
-                % (self.reason, self.gaps))
-        self.mode = "confirm"
-        if self.auto_save:
-            # 方案 B：滚完直接出图并保存，不再等第二次回车。
-            # 滚动中按 Esc 仍可放弃，按 Enter 则是「停在这里并保存」。
-            out = self.build()
-            log("long shot end reason=%s parts=%d total=%d gaps=%d dir=%s auto=1"
-                % (self.reason or "edge", len(self.parts), self.total,
-                   self.gaps, self.dir))
-            return out
-        while True:
-            if time.time() - self._t0 > self.keep_limit:
-                self.reason = "timeout"
-                break
-            ev = self.ad.poll()
-            if ev == "esc":
-                self.reason = "esc"
-                return None
-            if ev == "enter":
-                break
-            # 等按键时不去抓帧：没在滚的时候截屏纯属浪费 CPU
-            self.ad.sleep(0.02)
-        out = self.build()
-        log("long shot end reason=%s parts=%d total=%d gaps=%d dir=%s"
-            % (self.reason or "enter", len(self.parts), self.total,
-               self.gaps, self.dir))
-        return out
+            if self.reason == "periodic":
+                self._say("long_periodic", force=True)
+            elif self.reason == "end":
+                self._say("long_edge_up" if direction < 0
+                          else "long_edge_down", force=True)
+            return self.build()
 
-    def auto(self, d):
-        """自动滚：一直滚到页面到底/到顶，或者用户按停。"""
-        self.mode = "auto"
-        self._commit_at = time.time()     # 卡死判据从现在开始算
-        if not self.parts:
-            self.dir = d
-        self._say("long_auto" if d > 0 else "long_auto_up", force=True,
-                  h=self.total, n=len(self.parts) + 1)
-        log("long auto start dir=%s target=%d" % (d, self._plan()))
-
-        stuck = 0
-        bad = 0
-        steps = 0
-        stop = None
-        while True:
-            if stop:
-                break
-            steps += 1
-            if steps > 300 or time.time() - self._t0 > 120:
-                # 保险丝：绝不允许无限转下去（真机上用户会先按 Esc）
-                self.reason = "end"
-                break
-            ev = self.ad.poll()
-            if ev in ("esc", "enter"):
-                stop = ev
-                break
-            if time.time() - self._t0 > 600:
-                self.reason = "timeout"
-                break
-            if self.total >= self.max_rows:
-                self.limit = True
-                break
-            # 六秒一条都没拼上：页面在动（视频/动画）但滚不动，或者卡住了。
-            # 再等下去只会让用户对着提示条干瞪眼，按结束处理。
-            if time.time() - self._commit_at > 6.0:
-                self.reason = "end"
-                break
-            ok = getattr(self.ad, "ok", None)
-            if ok is not None and not ok():
-                self.reason = "focus"
-                break
-
-            n = self._plan()
-            self.sent = n
-            self.ad.scroll(d, n)
-            # 每段之间歇一下：一是让用户看清进度、不再「一路狂滚」，
-            # 二是给平滑滚动一点收尾时间，拼缝更准。
-            if self.step_gap > 0:
-                self.ad.sleep(self.step_gap)
-            cur, sig, ev2 = self._settle()
-            # 滚动中按方向键不该打断当前这一程（方向在启动前就定了）；
-            # 只有明确停止/完成键才收尾。
-            if ev2 in ("esc", "enter") and not stop:
-                stop = ev2
-            if cur is None:
-                self.ad.sleep(0.05)
-                continue
-
-            shift, sig = self._measure(cur, sig, d)
-            if shift:
-                stuck = bad = 0
-                if not self._commit(cur, sig, shift, d):
-                    break
-                if self.reason == "coarse":
-                    # 一步跨了整屏。首步常因页面惯性/步长未校准而偏大，
-                    # 多给几次机会（每次已把基准挪到当前帧、步长调小），
-                    # 连续几次都这样才认定这个窗口真的没法拼。
-                    if not self.parts and self.coarse_tries < 3:
-                        self.coarse_tries += 1
-                        self.reason = ""
-                        self.calibrated = False   # 重新标定步长
-                        log("long coarse retry %d" % self.coarse_tries)
-                        continue
-                    break
-                self._say("long_auto" if d > 0 else "long_auto_up",
-                          h=self.total, n=len(self.parts) + 1)
-            else:
-                self.sent = 0
-                if self._ndiff(self.base_sig, sig) <= 2:
-                    # 画面一点没动：多半是已经滚到这一头（到顶/到底），
-                    # 也可能控件不响应。记下来，收尾时给明确提示。
-                    stuck += 1
-                    if stuck >= 2:
-                        self.reason = "edge"
-                        break
-                else:
-                    # 变了却量不出位移：动画没停 / 一步跨了整屏 / 多栏还在找 pane。
-                    # 起步阶段这几帧最脆弱（还在标定步长、圈滚动栏），绝不能
-                    # 两下就判死刑——重置基准帧继续试，给足宽限。
-                    bad += 1
-                    # 前两次保留基准帧：动画中途或页面到头前的那一小段
-                    # 常常「变了却量不出」，一旦立刻换基准，这一步新露出
-                    # 的内容就永久丢失，收尾补量也救不回来（表现为长图顶
-                    # 端少一屏）。第三次仍量不出才换基准并记一次缺口。
-                    if bad >= 3:
-                        self.base_img, self.base_sig = cur, sig
-                        self.gaps += 1
-                        bad = 0
-                        self.calibrated = False              # 重新标定步长
-                        self._say("long_slow", h=self.total, force=True)
-                        log("long unmeasurable, reset base (steps=%d)" % steps)
-            if stop:
-                break
-        # 收尾：最后那次滚动可能还在动画中，再等一帧把尾巴接上，别丢内容
-        if self.reason in ("end", "focus") or stop in ("enter", "esc"):
-            cur, sig, _ = self._settle()
-            if cur is not None:
-                shift, sig = self._measure(cur, sig, d)
-                if shift:
-                    self._commit(cur, sig, shift, d)
-        self.mode = "confirm"
-        if stop == "esc":
-            self.reason = "esc_auto"
-        if not self.parts:
-            if self.reason == "edge":
-                self._say("long_edge_up" if d < 0 else "long_edge_down",
-                          force=True)
-            else:
-                self._say("long_toocoarse" if self.gaps else "long_noscroll",
-                          force=True)
-        elif self.reason == "end":
-            self._say("long_end" if d > 0 else "long_end_up", force=True,
-                      h=self.total)
-        else:
-            self._say("long_stopped", force=True, h=self.total)
-        log("long auto stop reason=%s stop=%s parts=%d total=%d gaps=%d px/notch=%.1f"
-            % (self.reason, stop, len(self.parts), self.total, self.gaps,
-               self.px_per_notch))
-
-    def _plan(self):
-        """这一步发多少条滚动消息：第一条只发 1，先量出这控件一行走多远。"""
-        if not self.calibrated:
-            return 1
-        ch = max(160, self.h - self.st - self.sb)
-        # 每段只走视口的一小部分：浏览器是平滑滚动，一次发多了会连带滑过头，
-        # 一过头就整屏没重叠；走小一点既留足重叠，节奏也更慢、看得清。
-        target = int(ch * self.step_ratio)
-        n = int(round(target / max(4.0, self.px_per_notch)))
-        return max(1, min(3 if getattr(self.ad, "kind", "") == "wheel" else 24, n))
-
-    def _settle(self):
-        """滚动后等画面停下来再量位移。
-
-        Chromium 是平滑滚动（一格也要滑 150~250ms），发完立刻抓会量到半路
-        的位移，拼出来就少一块。这里连抓两帧一样才算停。
-        """
-        t0 = time.time()
-        prev = None
-        last = last_sig = None
-        stable = 0
-        ev = None
-        while time.time() - t0 < 1.0:
-            self.ad.sleep(0.012)
-            if ev is None:
+        if not self.auto_save and self.reason in ("end", "unverified",
+                                                  "periodic", "limit"):
+            # 非自动保存路径：停下来让用户看一眼，Enter 收工 / Esc 放弃
+            t0 = time.time()
+            while time.time() - t0 < self.keep_limit:
                 ev = self.ad.poll()
-            cur = self._grab()
-            if cur is None:
-                continue
-            sig = self._sig(cur)
-            if prev is not None and self._ndiff(sig, prev) <= 2:
-                stable += 1
-            else:
-                stable = 0
-            prev = sig
-            last, last_sig = cur, sig
-            if stable >= 3 and time.time() - t0 >= 0.16:
-                break
-            if ev:
-                break
-        return last, last_sig, ev
-
-    def _fixed_probe(self, cur):
-        """首段拼接前预估固定栏，只用于本次位移识别。
-
-        旧流程要等第一段拼成功后才识别固定栏，但聊天类应用的底部输入框
-        又会让第一段的正确位移复核失败，形成死锁。这里先临时排除固定栏；
-        真正拼接时 _commit 会再测一次、锁定并只调整一次总高度。
-        """
-        if self.fixed_locked:
-            return self.st, self.sb
-        if self.exact:
-            # 用户亲手框的边界就是最终边界：框内不再裁任何东西
-            return 0, 0
-        sb = static_bottom(self.base_img, cur,
-                           min(260, int(self.h * 0.36)),
-                           x0=self.mx0, x1=self.mx1)
-        st = static_top(self.base_img, cur,
-                        min(int(self.h * 0.30), 260),
-                        x0=self.mx0, x1=self.mx1)
-        sb = sb if sb >= 12 else 0
-        st = st if st >= 12 else 0
-        if st + sb > self.h - 120:
-            return 0, 0
-        return st, sb
-
-    def _measure(self, cur, sig, d):
-        """当前帧相对基准帧滚了多少像素（永远返回正数），附带给到用的指纹。"""
-        # 画面一点没变就别去投票：整屏都一样时，哈希投票会给「重复内容」
-        # 投出一堆假位移，静止页面也会被拼进一堆重复条带。
-        if self._ndiff(self.base_sig, sig) <= 2:
-            return 0, sig
-        # 自绘多栏窗口先圈识别区再量，不能等整窗「碰巧成功」——静态导航
-        # 占比变化时，整窗匹配会时好时坏，重置基准后还会丢掉中间内容。
-        if (getattr(self.ad, "kind", "") == "wheel" and not self.parts
-                and self.pane_tries == 0):
-            self.pane_tries = 1
-            self._find_pane(self.base_img, cur)
-            sig = self._sig(cur)
-        st, sb = self._fixed_probe(cur)
-        sh = self._find_shift(cur, sig, d, st, sb)
-        ch = self.h - st - sb
-        if ((not sh or sh >= ch - 6) and self.pane_tries < 2
-                and not self.parts):
-            # 整行怎么都对不上，可能是「多栏窗口只滚了其中一栏」：
-            # 圈出真正在动的那一栏，用它重新量一次。识别范围改变并不意味着
-            # 输出也要裁成同样宽度，尤其是自绘窗口右侧的稀疏正文。
-            self.pane_tries += 1
-            old = (self.x0, self.x1, self.mx0, self.mx1)
-            old_sig = self.base_sig
-            self._find_pane(self.base_img, cur)
-            if (self.mx0, self.mx1) != old[2:]:
-                sig2 = self._sig(cur)
-                st2, sb2 = self._fixed_probe(cur)
-                sh2 = self._find_shift(cur, sig2, d, st2, sb2)
-                if sh2:
-                    log("long measured after pane shift=%d fixed=%d/%d"
-                        % (sh2, st2, sb2))
-                    return sh2, sig2
-                self.x0, self.x1, self.mx0, self.mx1 = old
-                self.base_sig = old_sig
-        return sh, sig
-
-    def _find_shift(self, cur, sig, d, st=None, sb=None):
-        if st is None:
-            st = self.st
-        if sb is None:
-            sb = self.sb
-        rx0 = self.mx0 + 4
-        rx1 = max(self.mx0 + 84, self.mx1 - 26)
-        if d > 0:
-            sh = find_scroll_shift(self.base_sig, sig, bottom=sb)
-            if sh:
-                sh = refine_shift(self.base_img, cur, sh, sb, st, rx0, rx1)
-            return sh
-        # 向上滚：内容整体下移，把两帧对调才是「正向位移」
-        sh = find_scroll_shift(sig, self.base_sig, bottom=sb)
-        if sh:
-            sh = refine_shift(cur, self.base_img, sh, sb, st, rx0, rx1)
-        return sh
-
-    def _align_top(self, base_sig, cur_sig, shift):
-        """向上拼接时求顶部固定栏高度：使 cur[st+shift:] 与 base[st:] 对齐。
-
-        比「哪几行没动」更可靠——工具栏里会动的小图标、内容本身高度重复
-        （每行只差一个行号）都会让灰度/哈希判据失灵，但对齐关系不会变：
-        滚动 shift 行后，原来的第 st 行正好落到 cur 的第 st+shift 行。
-        """
-        h = len(cur_sig)
-        max_st = min(240, shift - 1, h - shift - 140)
-        best, best_ok = 0, -1
-        for s in range(0, max_st + 1):
-            ok = 0
-            for k in range(96):
-                y = s + shift + k
-                if y >= h:
+                if ev == "esc":
+                    self.reason = "esc"
+                    return None
+                if ev == "enter":
                     break
-                if cur_sig[y] == base_sig[s + k]:
-                    ok += 1
-            if ok > best_ok:
-                best_ok, best = ok, s
-            if best_ok >= 94:
-                break
-        return best if best_ok >= 88 else 0
-
-    def _commit(self, cur, sig, shift, d):
-        """把新露出来的 shift 行贴上去。返回 False 表示该收工了。"""
-        ch = self.h - self.st - self.sb
-        if ch < 60:
-            ch = self.h
-        if shift >= ch - 6:
-            # 一步跨了整屏，重叠没了，中间那段找不回来：记账，从这儿续。
-            # 同时把「一格多少像素」往下修，下一步就不会再冲过头
-            self.gaps += 1
-            self.sent = 0
-            self.px_per_notch = max(4.0, self.px_per_notch * 0.7)
-            self.base_img, self.base_sig = cur, sig
-            self._say("long_slow", h=self.total, force=True)
-            if not self.parts:
-                self.reason = "coarse"
-            log("long gap shift=%d ch=%d" % (shift, ch))
-            return True
-        if (not self.exact) and not self.fixed_locked and shift >= 12:
-            # 先用常规判据（灰度/哈希）；它判不出来时，向上再用「对齐关系」
-            # 兜底解一次。仅在常规判据失效时启用，避免改动既有稳定行为。
-            self.st, self.sb = self._fixed_probe(cur)
-            if self.st < 12 and d < 0:
-                try:
-                    st_align = self._align_top(self.base_sig, sig, shift)
-                except Exception:
-                    st_align = 0
-                if st_align >= 12:
-                    self.st = st_align
-                    log("long fixed top by align=%d" % st_align)
-            if self.st + self.sb > self.h - 120:
-                self.st = self.sb = 0
-            self.fixed_locked = True
-            # 首帧能用的只有中间正文，固定栏不算进总高度
-            self.total = max(1, self.total - self.st - self.sb)
-            log("long fixed bars top=%d bottom=%d" % (self.st, self.sb))
-        if (not self.exact) and d > 0 and self.st < 12 and shift >= 12 and len(self.parts) <= 3:
-            # 向下拼接的条带用不到 st，只有「首帧顶部」需要它；首次没测准
-            # 就在后续帧再补一次，避免长图最上面顶着浏览器工具栏。
-            try:
-                st2 = static_top(self.base_img, cur,
-                                 min(int(self.h * 0.30), 260),
-                                 x0=self.mx0, x1=self.mx1)
-            except Exception:
-                st2 = 0
-            if st2 >= 12:
-                self.st = st2
-                self.total = max(1, self.total - st2)
-                log("long fixed top late=%d" % st2)
-        if d > 0:
-            strip = cur.crop((self.x0, self.h - self.sb - shift,
-                              self.x1, self.h - self.sb))
-            self.parts.append(strip)
-        else:
-            strip = cur.crop((self.x0, self.st, self.x1, self.st + shift))
-            self.parts.insert(0, strip)
-        self.total += strip.height
-        if self.sent:
-            # 页面到底/到顶那一下，实际位移会小于我们发的格数（滚动被夹住），
-            # 这种「残步」不能拿来校准，否则一格滚多少会被越算越小
-            want = self.sent * self.px_per_notch
-            inst = max(4.0, min(600.0, shift / float(self.sent)))
-            if not self.calibrated:
-                self.px_per_notch = inst
-                self.calibrated = True
-            elif inst < self.px_per_notch * 0.85:
-                # 有些窗口每次最多滚固定距离（发的格数被吃掉），要往小修正。
-                # 但页面到头那一下也是「短步」，所以连续两次才算数。
-                self.short_steps += 1
-                if self.short_steps >= 2 and shift >= 0.25 * want:
-                    self.px_per_notch = inst
-                    self.short_steps = 0
-            else:
-                self.short_steps = 0
-                if inst > self.px_per_notch:
-                    self.px_per_notch = min(
-                        600.0, 0.5 * self.px_per_notch + 0.5 * inst)
-            self.sent = 0
-        self.base_img, self.base_sig = cur, sig
-        self._commit_at = time.time()
-        if self.mode != "auto":
-            self._say("long_tip", h=self.total, d=shift)
-        log("long +%d px total=%d" % (shift, self.total))
-        if self.total >= self.max_rows:
-            self.limit = True
-            return False
-        return True
-
-    def build(self):
-        """按页序拼成一张图：正文 + 底部固定栏。"""
-        if self.anchor is None:
-            return None
-        st = max(0, min(self.st, self.h - 60))
-        sb = max(0, min(self.sb, self.h - st - 60))
-        body = self.anchor.crop((self.x0, st, self.x1, self.h - sb))
-        parts = [p for p in self.parts if p.height > 0]
-        rows = ([body] + parts) if self.dir >= 0 else (parts + [body])
-        if sb:
-            rows.append(self.anchor.crop((self.x0, self.h - sb,
-                                          self.x1, self.h)))
-        rows = [r for r in rows if r.height > 0]
-        total_h = sum(r.height for r in rows)
-        out = Image.new("RGB", (self.x1 - self.x0, max(1, total_h)))
-        y = 0
-        for r in rows:
-            out.paste(r, (0, y))
-            y += r.height
-        out = out.crop((0, 0, self.x1 - self.x0, max(1, y)))
-        # 拼接缝上偶尔会夹进一整行「窗口边框/黑边」：整行又暗又平，且只占
-        # 一行。它没有任何正文信息，直接用上一行覆盖掉，避免长图每隔一段
-        # 出现一条黑线（向下截图时最容易命中捕获区最底那行）。
-        try:
-            g = out.convert("L")
-            px = g.load()
-            ow, oh = out.size
-
-            def rowstat(yy):
-                vals = [px[xx, yy] for xx in range(0, ow, 9)]
-                return max(vals), max(vals) - min(vals), sum(vals) / len(vals)
-
-            for yy in range(oh - 1, 0, -1):
-                hi, spread, mean = rowstat(yy)
-                if mean < 90 and spread < 40:
-                    # 只处理「夹在正文里的单行黑边」：上下都得是亮的正文，
-                    # 整块深色区域（标题栏、状态栏）一律不动
-                    if (rowstat(yy - 1)[2] > 150
-                            and (yy + 1 >= oh or rowstat(yy + 1)[2] > 150)):
-                        out.paste(out.crop((0, yy - 1, ow, yy)), (0, yy))
-        except Exception:
-            pass
-        return out
+                self.ad.sleep(0.05)
+        return self.build()
 
 
 class _LongAdapter(object):
@@ -2990,6 +3040,39 @@ class _LongAdapter(object):
         self._first = True
         self.hook = KeyHook()
         self.hook.install()
+
+    # ------------------------------------------------------------ 滚动条真值
+    def pos(self):
+        """滚动条当前位置（单位数）。没有滚动条的窗口返回 None。"""
+        if self.kind != "vscroll" or not self.target:
+            return None
+        try:
+            si = SCROLLINFO()
+            si.cbSize = ctypes.sizeof(SCROLLINFO)
+            si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS
+            if not user32.GetScrollInfo(self.target, SB_VERT,
+                                        ctypes.byref(si)):
+                return None
+            if si.nMax <= si.nMin:
+                return None
+            return int(si.nPos)
+        except Exception:
+            return None
+
+    def seek(self, units):
+        """绝对定位到 units（等价于把滚动条拖到那一格）。"""
+        if self.kind != "vscroll" or not self.target:
+            return False
+        try:
+            units = int(units)
+            w = (units & 0xFFFF) << 16
+            user32.SendMessageW(self.target, WM_VSCROLL,
+                                SB_THUMBTRACK | w, 0)
+            user32.SendMessageW(self.target, WM_VSCROLL,
+                                SB_THUMBPOSITION | w, 0)
+            return True
+        except Exception:
+            return False
 
     def close(self):
         """长截图结束：务必卸载钩子，否则全局键盘会被一直拦截。"""
@@ -4639,6 +4722,9 @@ class SnipApp(object):
         elif shot.reason == "timeout":
             note = T("toast_long_timeout")
             level = "warn"
+        elif shot.reason == "unverified":
+            note = T("toast_long_unverified")
+            level = "warn"
         self._save_image(out, note, level=level, long=True)
 
     # ------------------------------------------------------------ 消息处理
@@ -5220,6 +5306,18 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv:
         sys.exit(selftest())
     if "--test-long" in sys.argv:
+        # 长截图引擎 v2 的验收用例在 tests/offline/verify_adversarial.py；
+        # 仓库整理后它是唯一入口，找不到才退回内置的旧场景。
+        here = os.path.dirname(os.path.abspath(__file__))
+        adv = os.path.join(here, "tests", "offline", "verify_adversarial.py")
+        if os.path.isfile(adv):
+            import runpy
+            try:
+                sys.argv = [adv]
+                runpy.run_path(adv, run_name="__main__")
+            except SystemExit as e:
+                sys.exit(e.code or 0)
+            sys.exit(0)
         sys.exit(test_long())
     _install_crash_handlers()
     _cfg = load_config()
