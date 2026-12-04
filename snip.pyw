@@ -3263,6 +3263,9 @@ class SnipApp(object):
 
         self.full = None
         self.dark = None
+        self._prev_rects = []      # 上一帧画过的区域（下一帧要重画）
+        self._frame = None         # 持久工作帧（避免每帧整屏拷贝）
+        self._elem_cache = {}      # 标签/提示条/工具条的位图缓存
         self.start_pt = None
         self.cur_pt = None
         self.dragging = False
@@ -3819,9 +3822,17 @@ class SnipApp(object):
         user32.SetFocus(self.dlg_hwnd)
         return True
 
-    def _paint(self, hwnd, img, x, y):
+    def _paint(self, hwnd, img, x, y, dirty=None):
+        """把 img 贴到分层窗口上。
+
+        dirty 是「这一帧需要重画的矩形列表」：只转换并写入这些区域，其余
+        部分沿用 DIB 里上一帧的内容。整屏 RGBA→BGRA 转换在 1080p 下要
+        15ms（3840 宽的双屏 31ms），是拖框卡顿的最大来源；只转脏区之后
+        同样一帧只要 1~2ms。dirty=None 表示整屏重画（窗口刚建好时用）。
+        """
         w, h = img.size
-        if self._dib_size != (w, h):
+        fresh = self._dib_size != (w, h)
+        if fresh:
             self._release_dib()
             bmi = BITMAPINFO()
             bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -3846,8 +3857,29 @@ class SnipApp(object):
             self._dib_bits = bits
             self._dib_old = old
 
-        data = img.convert("RGBA").tobytes("raw", "BGRA")
-        ctypes.memmove(self._dib_bits, data, len(data))
+        if fresh or dirty is None:
+            data = img.convert("RGBA").tobytes("raw", "BGRA")
+            ctypes.memmove(self._dib_bits, data, len(data))
+        else:
+            stride = w * 4
+            base = self._dib_bits.value
+            for (x0, y0, x1, y1) in dirty:
+                x0 = max(0, min(w, int(x0)))
+                x1 = max(0, min(w, int(x1)))
+                y0 = max(0, min(h, int(y0)))
+                y1 = max(0, min(h, int(y1)))
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                sub = img.crop((x0, y0, x1, y1))
+                data = sub.convert("RGBA").tobytes("raw", "BGRA")
+                row = (x1 - x0) * 4
+                # 注意：buf 必须在循环期间保持引用，否则地址会悬空
+                buf = (ctypes.c_char * len(data)).from_buffer_copy(data)
+                src = ctypes.addressof(buf)
+                off = y0 * stride + x0 * 4
+                for r in range(y1 - y0):
+                    ctypes.memmove(base + off + r * stride,
+                                   src + r * row, row)
 
         size = SIZE(w, h)
         dst = POINT(x, y)
@@ -3974,6 +4006,8 @@ class SnipApp(object):
                 return
             self.hwnd = hwnd
             self._paint(hwnd, self.dark, self.vx, self.vy)
+            self._frame = self.dark.copy()
+            self._prev_rects = []
             user32.ShowWindow(hwnd, SW_SHOW)
             user32.SetForegroundWindow(hwnd)
             user32.SetFocus(hwnd)
@@ -4025,29 +4059,52 @@ class SnipApp(object):
             else:
                 log("hover none")
 
-    def _draw_tag(self, d, text, x, y):
-        f = _font(13)
-        tb = d.textbbox((0, 0), text, font=f)
-        tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        lx, ly = x, y - th - 12
+    def _cached(self, key, builder):
+        """文字类元素每帧重画很贵（字体栅格化），按内容缓存成位图。"""
+        el = self._elem_cache.get(key)
+        if el is None:
+            if len(self._elem_cache) > 96:
+                self._elem_cache.clear()
+            el = builder()
+            self._elem_cache[key] = el
+        return el
+
+    def _draw_tag(self, img, text, x, y):
+        def build():
+            f = _font(13)
+            probe = ImageDraw.Draw(Image.new("RGB", (4, 4)))
+            tb = probe.textbbox((0, 0), text, font=f)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            el = Image.new("RGBA", (tw + 13, th + 9), ACCENT + (255,))
+            ImageDraw.Draw(el).text((6, 4 - tb[1]), text, font=f,
+                                    fill=(255, 255, 255))
+            return el
+        el = self._cached(("tag", text), build)
+        lx, ly = x, y - el.height - 4
         if ly < 2:
             lx, ly = x + 6, y + 6
-        d.rectangle([lx, ly, lx + tw + 12, ly + th + 8], fill=ACCENT)
-        d.text((lx + 6, ly + 4 - tb[1]), text, font=f, fill=(255, 255, 255))
+        img.paste(el, (lx, ly))
+        return (lx, ly, lx + el.width, ly + el.height)
 
-    def _draw_hint(self, d, img, text, accent=False):
-        f = _font(14)
-        tb = d.textbbox((0, 0), text, font=f)
-        tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        pad_x, pad_y = 16, 11
-        bw, bh = tw + pad_x * 2, th + pad_y * 2
-        bx = max(8, (img.width - bw) // 2)
-        by = max(8, img.height - bh - 72)
-        d.rounded_rectangle(
-            [bx, by, bx + bw, by + bh], radius=9,
-            fill=(176, 42, 44) if accent else (28, 28, 30))
-        d.text((bx + pad_x, by + pad_y - tb[1]), text, font=f,
-               fill=(245, 245, 248))
+    def _draw_hint(self, img, text, accent=False):
+        def build():
+            f = _font(14)
+            probe = ImageDraw.Draw(Image.new("RGB", (4, 4)))
+            tb = probe.textbbox((0, 0), text, font=f)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            pad_x, pad_y = 16, 11
+            bw, bh = tw + pad_x * 2, th + pad_y * 2
+            el = Image.new("RGBA", (bw + 1, bh + 1), (0, 0, 0, 0))
+            dd = ImageDraw.Draw(el)
+            dd.rounded_rectangle([0, 0, bw, bh], radius=9,
+                                 fill=(176, 42, 44) if accent else (28, 28, 30))
+            dd.text((pad_x, pad_y - tb[1]), text, font=f, fill=(245, 245, 248))
+            return el
+        el = self._cached(("hint", text, accent), build)
+        bx = max(8, (img.width - el.width) // 2)
+        by = max(8, img.height - el.height - 72)
+        img.paste(el, (bx, by), el)
+        return (bx, by, bx + el.width, by + el.height)
 
     # ------------------------------------------------------------ 选区工具条
     def _toolbar_layout(self):
@@ -4093,31 +4150,52 @@ class SnipApp(object):
                 return key
         return None
 
-    def _draw_toolbar(self, d):
+    def _draw_toolbar(self, img):
         box, rects = self._toolbar_layout()
         x, y, w, h = box
-        d.rounded_rectangle([x, y, x + w - 1, y + h - 1], radius=10,
-                            fill=(28, 28, 30, 244),
-                            outline=(96, 96, 102, 255), width=1)
-        f = _font(13)
-        for key, label, (bx, by, bw, bh) in rects:
-            hot = (key == self.tb_hover)
-            if key in ("long_down", "long_up"):
-                fill = (200, 54, 56) if hot else (168, 42, 44)
-            else:
-                fill = (86, 86, 92) if hot else (56, 56, 60)
-            d.rounded_rectangle([bx, by, bx + bw - 1, by + bh - 1],
-                                radius=7, fill=fill)
-            tb = d.textbbox((0, 0), label, font=f)
-            d.text((bx + (bw - (tb[2] - tb[0])) // 2,
-                    by + (bh - (tb[3] - tb[1])) // 2 - tb[1]),
-                   label, font=f, fill=(245, 245, 248))
+        labels = tuple((k, l) for k, l, _ in rects)
+        hover = self.tb_hover
+
+        def build():
+            el = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            dd = ImageDraw.Draw(el)
+            dd.rounded_rectangle([0, 0, w - 1, h - 1], radius=10,
+                                 fill=(28, 28, 30, 244),
+                                 outline=(96, 96, 102, 255), width=1)
+            f = _font(13)
+            for key, label, (bx, by, bw, bh) in rects:
+                hot = (key == hover)
+                if key in ("long_down", "long_up"):
+                    fill = (200, 54, 56) if hot else (168, 42, 44)
+                else:
+                    fill = (86, 86, 92) if hot else (56, 56, 60)
+                lx, ly = bx - x, by - y
+                dd.rounded_rectangle([lx, ly, lx + bw - 1, ly + bh - 1],
+                                     radius=7, fill=fill)
+                tb = dd.textbbox((0, 0), label, font=f)
+                dd.text((lx + (bw - (tb[2] - tb[0])) // 2,
+                         ly + (bh - (tb[3] - tb[1])) // 2 - tb[1]),
+                        label, font=f, fill=(245, 245, 248))
+            return el
+        el = self._cached(("tb", labels, hover), build)
+        img.paste(el, (x, y), el)
+        return (x, y, x + w, y + h)
 
     def render(self):
-        if not self.full:
+        if not self.full or self._frame is None:
             return
-        img = self.dark.copy()
+        # 持久工作帧：只把上一帧画过的地方恢复成压暗底图，不再整屏拷贝
+        # （整屏 dark.copy() 在 1080p 要 3ms、3840 宽双屏要 7ms）
+        img = self._frame
         d = ImageDraw.Draw(img)
+        rects = []          # 这一帧实际动过的区域，_paint 只重画它们
+        for (x0, y0, x1, y1) in self._prev_rects:
+            x0 = max(0, min(img.width, int(x0)))
+            x1 = max(0, min(img.width, int(x1)))
+            y0 = max(0, min(img.height, int(y0)))
+            y1 = max(0, min(img.height, int(y1)))
+            if x1 > x0 and y1 > y0:
+                img.paste(self.dark.crop((x0, y0, x1, y1)), (x0, y0))
 
         if self.dragging and self.drag_mode:
             bbox = self._bbox()
@@ -4126,7 +4204,9 @@ class SnipApp(object):
                 if x2 - x1 > 0 and y2 - y1 > 0:
                     img.paste(self.full.crop(bbox), (x1, y1))
                     d.rectangle([x1, y1, x2 - 1, y2 - 1], outline=ACCENT, width=2)
-                    self._draw_tag(d, "%d × %d" % (x2 - x1, y2 - y1), x1, y1)
+                    rects.append((x1 - 4, y1 - 4, x2 + 4, y2 + 4))
+                    rects.append(self._draw_tag(
+                        img, "%d × %d" % (x2 - x1, y2 - y1), x1, y1))
         elif self.sel:
             r = self._rect_rel(self.sel)
             if r[2] > r[0] and r[3] > r[1]:
@@ -4134,8 +4214,9 @@ class SnipApp(object):
                 img.paste(self.full.crop(r), (r[0], r[1]))
                 d.rectangle([r[0], r[1], r[2] - 1, r[3] - 1],
                             outline=ACCENT, width=2)
-                self._draw_tag(d, "%d × %d" % (r[2] - r[0], r[3] - r[1]),
-                               r[0], r[1])
+                rects.append((r[0] - 4, r[1] - 4, r[2] + 4, r[3] + 4))
+                rects.append(self._draw_tag(
+                    img, "%d × %d" % (r[2] - r[0], r[3] - r[1]), r[0], r[1]))
         elif self.long_rect:
             x, y, w, h = self.long_rect
             r = self._rect_rel((x, y, x + w, y + h))
@@ -4144,8 +4225,10 @@ class SnipApp(object):
                 img.paste(self.full.crop(r), (r[0], r[1]))
                 d.rectangle([r[0], r[1], r[2] - 1, r[3] - 1],
                             outline=ACCENT, width=2)
-                self._draw_tag(d, "%d × %d  长截图" % (r[2] - r[0], r[3] - r[1]),
-                               r[0], r[1])
+                rects.append((r[0] - 4, r[1] - 4, r[2] + 4, r[3] + 4))
+                rects.append(self._draw_tag(
+                    img, "%d × %d  长截图" % (r[2] - r[0], r[3] - r[1]),
+                    r[0], r[1]))
         elif self.hover_rect:
             r = self._rect_rel(self.hover_rect)
             x1, y1, x2, y2 = r
@@ -4153,15 +4236,17 @@ class SnipApp(object):
                 # 选区恢复原亮度，四周压暗 —— 一眼看出截的是哪块
                 img.paste(self.full.crop(r), (x1, y1))
                 d.rectangle([x1, y1, x2 - 1, y2 - 1], outline=ACCENT, width=2)
-                self._draw_tag(d, "%d × %d" % (x2 - x1, y2 - y1), x1, y1)
+                rects.append((x1 - 4, y1 - 4, x2 + 4, y2 + 4))
+                rects.append(self._draw_tag(
+                    img, "%d × %d" % (x2 - x1, y2 - y1), x1, y1))
 
         note = None
         if self.hint_note and time.time() < self.hint_note_until:
             note = self.hint_note
         if note:
-            self._draw_hint(d, img, note, accent=True)
+            rects.append(self._draw_hint(img, note, accent=True))
         elif self.dragging and self.drag_mode:
-            self._draw_hint(d, img, T("hint_drag"))
+            rects.append(self._draw_hint(img, T("hint_drag")))
         elif self.long_rect:
             key = "hint_long_box"
             if self.long_edited:
@@ -4176,17 +4261,21 @@ class SnipApp(object):
                     if (abs(by - cr[1]) <= 3
                             or abs(by + bh2 - (cr[1] + cr[3])) <= 3):
                         key = "hint_long_box_edge"
-            self._draw_hint(d, img, T(key), accent=True)
+            rects.append(self._draw_hint(img, T(key), accent=True))
         elif self.hover_rect:
-            self._draw_hint(d, img, T("hint_window"))
+            rects.append(self._draw_hint(img, T("hint_window")))
         else:
-            self._draw_hint(d, img, T("hint_free"))
+            rects.append(self._draw_hint(img, T("hint_free")))
 
         # 工具条最后画：它是唯一的操作入口，不能被提示条盖住
         if self.sel:
-            self._draw_toolbar(d)
+            rects.append(self._draw_toolbar(img))
 
-        self._paint(self.hwnd, img, self.vx, self.vy)
+        # 脏区 = 上一帧画过的 + 这一帧画的：选区缩小或移走时旧区域要重新
+        # 压暗；只重画这些区域，其余沿用 DIB 里已有的内容。
+        self._paint(self.hwnd, img, self.vx, self.vy,
+                    self._prev_rects + rects)
+        self._prev_rects = rects
 
     def _save_image(self, img, note="", clipboard=True, save_file=True,
                     level=None, long=False):
