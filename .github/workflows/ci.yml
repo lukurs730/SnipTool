@@ -39,5 +39,8 @@ jobs:
       - name: 选区界面不会锁死电脑
         run: python tests/offline/verify_nolock.py
 
+      - name: 托盘图标自愈
+        run: python tests/offline/verify_tray.py
+
       - name: 脱敏与诊断包
         run: python tests/offline/verify_diag.py

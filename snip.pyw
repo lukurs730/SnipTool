@@ -1125,6 +1125,9 @@ WM_RBUTTONUP = 0x0205
 WM_LBUTTONDBLCLK = 0x0203
 WM_APP = 0x8000
 WM_TRAY = WM_APP + 1
+
+user32.RegisterWindowMessageW.restype = wintypes.UINT
+user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
 WM_ALREADY_RUNNING = WM_APP + 2
 WM_OPEN_SETTINGS = WM_APP + 3
 
@@ -3334,9 +3337,25 @@ class SnipApp(object):
         self.toast_hwnd = None
         self.toast_deadline = 0.0
         self.tray_hwnd = None
+        self.tray_watch_hwnd = None      # 监听 TaskbarCreated 的顶层隐藏窗口
+        self.tray_watch_msg = 0          # RegisterWindowMessage("TaskbarCreated")
+        self.tray_readd_at = 0.0         # 下次重试 NIM_ADD 的时间
+        self.tray_readd_tries = 0
         self.tray_added = False
         self.nid = None
         self.hicon = None
+        # 选区界面的图层窗口表。看门狗每轮主循环都要读它，必须在 __init__
+        # 里就初始化——否则第一次访问就抛 AttributeError，主循环直接瘫痪
+        # （曾经真的发生过：热键和截图全部失效）。
+        self._ov = {}
+        # 选区状态同理：以前只在 start_capture 里赋值，但主循环的渲染/看门狗
+        # 路径、以及任何提前退出的分支都可能读到它们。
+        self.sel = None
+        self.sel_kind = ""
+        self.tb_hover = None
+        self.drag_kind = None
+        self.drag_sel0 = None
+        self.drag_start = None
         self.cls_registered = False
         self.hotkey_snip = None
         self.hotkey_quit = None
@@ -3547,6 +3566,97 @@ class SnipApp(object):
             log("tray icon added, tip=%s" % nid.szTip)
         else:
             log("Shell_NotifyIcon ADD failed: %s" % ctypes.get_last_error())
+        self._setup_tray_watch()
+
+    # ------------------------------------------------------------ 托盘自愈
+    def _setup_tray_watch(self):
+        """建一个顶层隐藏窗口监听 TaskbarCreated。
+
+        为什么不能直接在托盘窗口上监听：TaskbarCreated 是**广播**消息，而托盘
+        窗口是 HWND_MESSAGE 的 message-only 窗口——实测（.tools/probe_taskbar.py）
+        广播消息根本送不到 message-only 窗口，只有顶层窗口能收到。所以这里必须
+        另建一个不显示、不进任务栏的顶层窗口专门收这条消息。
+        """
+        if self.tray_watch_hwnd:
+            return
+        try:
+            self.tray_watch_msg = user32.RegisterWindowMessageW("TaskbarCreated")
+        except Exception:
+            log("RegisterWindowMessage(TaskbarCreated) failed")
+            return
+        if not self.tray_watch_msg:
+            return
+        # WS_EX_TOOLWINDOW：不进任务栏；不传 WS_VISIBLE：始终隐藏
+        hwnd = user32.CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, self.CLS, self.WND_TRAY + "Watch",
+            WS_POPUP, 0, 0, 1, 1, None, None,
+            kernel32.GetModuleHandleW(None), None,
+        )
+        if not hwnd:
+            log("tray watch window create failed: %s" % ctypes.get_last_error())
+            return
+        self.tray_watch_hwnd = hwnd
+        log("tray watch window ready, TaskbarCreated=0x%04X"
+            % self.tray_watch_msg)
+
+    def _readd_tray(self):
+        """explorer 重启后重新挂上图标。
+
+        必须用 NIM_ADD：explorer 进程重启后它那边的图标记录已经全没了，
+        NIM_MODIFY 只会静默失败（返回成功但图标不出现）。
+
+        先 NIM_DELETE 再 NIM_ADD：同一个 (hWnd, uID) 重复 ADD 会返回 E_FAIL
+        （实测错误码 -2147467259）。explorer 重启后旧记录通常已经失效，
+        DELETE 会失败但无害；而在图标其实还活着的边界情况下（任务栏只是
+        重建了一次通知区），先删后加才能保证成功。
+        """
+        if not self.tray_hwnd or not self.nid:
+            return False
+        try:
+            self.nid.hWnd = self.tray_hwnd
+            self.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+            self.nid.hIcon = self.hicon
+            self.nid.szTip = T("tray_tip", hk=self.hotkey_label)
+            # 先删一次：失败无所谓（记录可能已经随 explorer 一起没了）
+            try:
+                shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self.nid))
+            except Exception:
+                pass
+            if shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self.nid)):
+                self.tray_added = True
+                self.tray_readd_tries = 0
+                log("tray icon re-added after taskbar restart")
+                return True
+            log("tray re-add failed: %s" % ctypes.get_last_error())
+            return False
+        except Exception:
+            log("tray re-add error:\n" + traceback.format_exc())
+            return False
+
+    def _on_taskbar_created(self):
+        """收到 TaskbarCreated：图标已经失效，立刻重建并安排重试。"""
+        log("TaskbarCreated received, re-adding tray icon")
+        self.tray_added = False          # 旧图标在新 explorer 里已不存在
+        self._readd_tray()
+        # explorer 刚起来时 Shell 可能还没准备好，ADD 会失败；安排几次重试
+        self.tray_readd_tries = 0
+        self.tray_readd_at = time.time() + 1.0
+
+    def _poll_tray_readd(self):
+        """主循环里调用：到点且图标还没回来就重试，最多 5 次。"""
+        if not self.tray_readd_at or self.tray_added:
+            self.tray_readd_at = 0.0
+            return
+        if time.time() < self.tray_readd_at:
+            return
+        if self.tray_readd_tries >= 5:
+            log("tray re-add gave up after 5 tries")
+            self.tray_readd_at = 0.0
+            return
+        self.tray_readd_tries += 1
+        self.tray_readd_at = 0.0
+        if not self._readd_tray():
+            self.tray_readd_at = time.time() + 1.0
 
     def _update_tray_tip(self):
         if not self.tray_added or not self.nid:
@@ -3597,6 +3707,12 @@ class SnipApp(object):
         if self.tray_added and self.nid:
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self.nid))
             self.tray_added = False
+        if self.tray_watch_hwnd:
+            try:
+                user32.DestroyWindow(self.tray_watch_hwnd)
+            except Exception:
+                pass
+            self.tray_watch_hwnd = None
 
     # ------------------------------------------------------------ 设置窗口
     def _mk_ctl(self, parent, cls, text, style, x, y, w, h, cid):
@@ -5344,6 +5460,11 @@ class SnipApp(object):
                     self.quit()
                 return 0
 
+            if (self.tray_watch_msg and msg == self.tray_watch_msg
+                    and hwnd and hwnd == self.tray_watch_hwnd):
+                self._on_taskbar_created()
+                return 0
+
             if msg == WM_TRAY and hwnd and hwnd == self.tray_hwnd:
                 event = int(lparam) & 0xFFFF
                 if event == WM_RBUTTONUP:
@@ -5591,6 +5712,10 @@ class SnipApp(object):
                     self.render()
                     self.last_render = now
                     self.need_render = False
+
+            # 托盘图标重试（explorer 刚重启时 Shell 可能还没就绪）
+            if self.tray_readd_at:
+                self._poll_tray_readd()
 
             # 提示条超时
             if self.toast_hwnd and time.time() >= self.toast_deadline:
