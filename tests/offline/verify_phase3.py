@@ -243,7 +243,6 @@ def build(theme):
     out["tb"] = app._toolbar_img(box, rects, None)
     out["tb_hot"] = app._toolbar_img(box, rects, "long_down")
     out["toast"] = app._toast_img("已复制 100 × 100", "ok")
-    out["mag"] = app._mag_img(200, 150)
     out["frame"] = app._build_long_frame(300, 200, "截图中", "top", 0.5)[0]
     return out
 
@@ -263,7 +262,7 @@ if ok_draw:
             if imgs["light"][k].tobytes() == imgs["dark"][k].tobytes()]
     check("两套主题画出来的图确实不同", not same,
           "相同: %s" % same if same else "")
-    for k in ("hint", "tb", "toast", "mag"):
+    for k in ("hint", "tb", "toast"):
         check("%s 尺寸在两套主题下一致（几何不随主题变）" % k,
               imgs["light"][k].size == imgs["dark"][k].size,
               "%s vs %s" % (imgs["light"][k].size, imgs["dark"][k].size))

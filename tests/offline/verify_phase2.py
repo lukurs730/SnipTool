@@ -100,122 +100,10 @@ def make_app(full=True):
     return app
 
 
-# =============================================================== 1. 放大镜
-print("== 1. 放大镜：几何 / 越界 / 摆放 / 状态机 ==")
-app = make_app()
-Z, SW, SH, FOOT = app.MAG_Z, app.MAG_SW, app.MAG_SH, app.MAG_FOOT
-BW = 2
-app.full.putpixel((500, 400), (255, 0, 0))
-img = app._mag_img(500, 400)
-check("放大镜尺寸 = 取样×倍数 + 边框 + 读数条",
-      img.size == (SW * Z + BW * 2, SH * Z + BW * 2 + FOOT),
-      "实际 %s" % (img.size,))
-ccx, ccy = BW + (SW // 2) * Z, BW + (SH // 2) * Z
-check("中心格就是光标那个像素",
-      img.getpixel((ccx + 1, ccy + 1)) == (255, 0, 0),
-      "中心格=%s" % (img.getpixel((ccx + 1, ccy + 1)),))
-check("十字准星画在中心格上",
-      img.getpixel((ccx + Z // 2, BW + 1)) == m.ACCENT
-      and img.getpixel((BW + 1, ccy + Z // 2)) == m.ACCENT)
-edge = app._mag_img(0, 0)
-check("取样越界用黑边补齐（贴边选区时不缺块）",
-      edge.getpixel((BW + 1, BW + 1)) == (0, 0, 0),
-      "左上=%s" % (edge.getpixel((BW + 1, BW + 1)),))
-foot = edge.crop((0, img.size[1] - FOOT, img.size[0], img.size[1]))
-check("读数条在图内且有字（底部不是纯背景）",
-      bool(foot.getcolors(maxcolors=4096))
-      and len(foot.getcolors(maxcolors=4096)) > 3)
 
-
-def mag_place_ok(fn, vw=1920, vh=1080, vx=0, vy=0):
-    """摆放函数是否合格：不越界、不盖住光标、贴边会翻转。"""
-    w, h = SW * Z + BW * 2, SH * Z + BW * 2 + FOOT
-    app.vw, app.vh, app.vx, app.vy = vw, vh, vx, vy
-    bad = []
-    for (px, py) in [(0, 0), (500, 400), (1900, 1000), (1919, 1079),
-                     (960, 540), (20, 1060), (1890, 20)]:
-        x, y = fn(px, py, w, h)
-        if x < vx or y < vy or x + w > vx + vw or y + h > vy + vh:
-            bad.append(("越界", px, py, x, y))
-        if x <= px < x + w and y <= py < y + h:
-            bad.append(("盖住光标", px, py, x, y))
-    app.vw, app.vh = 1920, 1080
-    return not bad, bad
-
-
-ok, bad = mag_place_ok(app._mag_place)
-check("摆放：不越界、不盖光标、贴边翻转", ok, "问题: %s" % bad[:2] if bad else "")
-
-
-def _broken_place(px, py, w, h):
-    """破坏版：永远放右下角，不翻转、不裁剪。"""
-    return px + 22, py + 22
-
-
-ok_bad, bad_bad = mag_place_ok(_broken_place)
-check("破坏实验：摆放写错时检查会 FAIL", not ok_bad,
-      "破坏版竟然通过了" if ok_bad else "抓到 %d 处问题" % len(bad_bad))
-
-# 状态机
-app.magnifier = True
-app.sel = None
-app.long_rect = None
-app.dragging = False
-check("没选区时显示", app._mag_want())
-app.sel = (100, 100, 400, 400)
-check("选区已定且没在拖 → 收起（不挡工具条）", not app._mag_want())
-app.dragging = True
-check("正在拖手柄 → 显示", app._mag_want())
-app.dragging = False
-app.sel = None
-app.long_rect = (10, 10, 300, 300)
-check("长截图框阶段 → 收起", not app._mag_want())
-app.long_rect = None
-app.magnifier = False
-check("关掉开关 → 不显示", not app._mag_want())
-app.magnifier = True
-
+# =============================================================== 1. 方向键微调
 print()
-print("== 2. 放大镜图层：不泄漏、鼠标穿透 ==")
-app2 = make_app()
-before = set(layer_windows())
-app2.mouse_pt = (600, 500)
-app2._ov_create()
-app2._ov_layout()
-made = [h for h in layer_windows() if h not in before]
-mag_st = app2._ov.get("mag") or {}
-check("mag 图层已建立", bool(mag_st.get("hwnd")), "图层数 %d" % len(made))
-check("mag 图层已显示", bool(mag_st.get("visible"))
-      and bool(u.IsWindowVisible(mag_st.get("hwnd") or 0)))
-check("mag 登记在 _OWN_HWNDS（命中测试要跳过它）",
-      mag_st.get("hwnd") in m._OWN_HWNDS)
-check("mag 图层鼠标穿透（WM_NCHITTEST → HTTRANSPARENT）",
-      m._layer_wndproc(mag_st.get("hwnd") or 0, m.WM_NCHITTEST, 0, 0)
-      == m.HTTRANSPARENT)
-check("mag 画出了内容（尺寸已定）", bool(mag_st.get("size")))
-app2._ov_destroy()
-time.sleep(0.2)
-left = [h for h in layer_windows() if h in made]
-check("销毁后无残留图层", not left, "残留 %d 个" % len(left) if left else "")
-
-# 选区定好后放大镜必须收起来（真的去布局一遍，不是只看 _mag_want）
-app3 = make_app()
-app3.mouse_pt = (600, 500)
-app3._ov_create()
-app3._ov_layout()
-mag3 = app3._ov["mag"]
-was_visible = bool(mag3["visible"])
-app3.sel = (100, 100, 500, 400)
-app3._ov_layout()
-check("选区定好后布局里真的把它隐藏了",
-      was_visible and not app3._ov["mag"]["visible"])
-app3._ov_destroy()
-time.sleep(0.1)
-
-
-# =============================================================== 3. 方向键微调
-print()
-print("== 3. 方向键微调：1px / 10px / 最近边 / 整体移动 / 边界 ==")
+print("== 1. 方向键微调：1px / 10px / 最近边 / 整体移动 / 边界 ==")
 app4 = make_app(full=False)
 app4.vx = app4.vy = 0
 app4.vw, app4.vh = 1920, 1080
@@ -289,9 +177,9 @@ check("破坏实验：没有最小边长保护会被抓到",
       "破坏版尺寸=%d" % (app4.sel[2] - app4.sel[0]))
 
 
-# =============================================================== 4. 长截图进度条 + 取消
+# =============================================================== 2. 长截图进度条 + 取消
 print()
-print("== 4. 长截图：进度条 / 取消按钮 / 取消链路 ==")
+print("== 2. 长截图：进度条 / 取消按钮 / 取消链路 ==")
 app5 = make_app(full=False)
 W_F, H_F = 400, 300
 img, cy, btn = app5._build_long_frame(W_F, H_F, m.T("long_auto", h=900, n=3),
@@ -412,9 +300,9 @@ check("新 adapter 收到进度", new.calls and new.calls[0][1] == 0.25,
       "%s" % (new.calls,))
 
 
-# =============================================================== 5. Toast 队列
+# =============================================================== 3. Toast 队列
 print()
-print("== 5. Toast：队列顺序 / 去重 / 上限 / 淡入淡出 / 避让任务栏 ==")
+print("== 3. Toast：队列顺序 / 去重 / 上限 / 淡入淡出 / 避让任务栏 ==")
 app6 = make_app(full=False)
 x1, y1, x2, y2 = app6._toast_work_area()
 check("工作区拿到的是任务栏之外的区域",
@@ -516,7 +404,7 @@ check("破坏实验：不排队的实现会被抓到", bad_order != ["A", "B", "
 
 # =============================================================== 6. 源码契约
 print()
-print("== 6. 滚动条真值：pos() / progress() 必须真的读到控件 ==")
+print("== 4. 滚动条真值：pos() / progress() 必须真的读到控件 ==")
 # 回归：SCROLLINFO 结构体曾经漏定义，pos() 抛 NameError 被 except 吞掉，
 # 「位移真值优先」在生产里从未生效（引擎一直在走标定回退）。这里用真实控件钉住。
 u.CreateWindowExW.restype = W.HWND
@@ -666,7 +554,7 @@ if out2 is not None:
           "首行=%d 末行=%d" % (rows2[0], rows2[-1]))
 
 print()
-print("== 7. 抓帧遮挡检查：别的窗口盖住截图区时不能抓错内容 ==")
+print("== 5. 抓帧遮挡检查：别的窗口盖住截图区时不能抓错内容 ==")
 # 真机实测：长截图跑几十秒，中间有别的窗口盖到截图区上，BitBlt 抓回来的就是
 # 别人的内容（抓到了另一个应用的页面，右侧还露着几行正文），后面怎么量都对不上，
 # 只会得到一个「无法确认对齐」的假失败。
@@ -745,12 +633,12 @@ for h in (kid, tgt, other):
 print()
 print("== 8. 源码契约：关键接线不能被后续改动删掉 ==")
 src = open(SNIP, encoding="utf-8").read()
-check("mag 图层在创建列表里",
-      '"chrome", "tag", "mag", "tb", "hint"' in src)
-check("mag 在层叠顺序里（压在红框上、低于工具条）",
-      '["bright", "dim", "chrome", "tag", "mag", "tb", "hint"]' in src)
-check("放大镜绘制走 _ov_paint（复用不擦背景的图层类）",
-      '_ov_paint("mag"' in src)
+# 放大镜功能已按用户要求整体移除（纯色背景上满屏网格反而碍眼）：
+# 断言它确实不在了，别让残留代码悄悄回来。
+check("放大镜已彻底移除（无 mag 图层）", '"mag"' not in src)
+check("放大镜方法已删", "_mag_img" not in src and "_mag_want" not in src)
+check("放大镜配置项已删", '"magnifier"' not in src)
+check("M 键开关已删", "VK_M = " not in src and "wparam == VK_M" not in src)
 check("方向键在有选区时走 _nudge_sel",
       "self._nudge_sel(wparam" in src)
 check("方向键不再直接触发长截图",
@@ -786,7 +674,7 @@ if FAILS:
 
 
 print()
-print("== 8. 输入窗必须永远在所有图层之上（渲染层改动引入的回归）==")
+print("== 6. 输入窗必须永远在所有图层之上（渲染层改动引入的回归）==")
 # 根因：ShowWindow(SW_SHOWNA/SW_SHOWNOACTIVATE) 会把窗口提到 Z 序顶部。
 # 图层靠 WM_NCHITTEST 穿透，但系统路由是「从 Z 序顶层往下找第一个非透明
 # 窗口」—— 图层压到输入窗上面就会抢走全部鼠标消息。表现：遮罩出来了、

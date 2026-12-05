@@ -273,7 +273,7 @@ _fields = ["_ov", "hwnd", "toast_hwnd", "toast_deadline", "tray_hwnd",
            "hint_note_until", "dragging", "drag_mode",
            "start_pt", "cur_pt", "press_pt", "long_pending",
            "long_prefill", "long_edited", "long_enabled",
-           "magnifier", "mouse_pt", "_mag_key",
+           "mouse_pt",
            "_toast_q", "_toast_cur", "long_frame_hwnd",
            "_long_cancel", "_long_btn_rect", "_long_frame_state",
            "vx", "vy", "vw", "vh", "hdc_screen", "hcursor", "hfont"]

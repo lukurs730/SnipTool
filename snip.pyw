@@ -151,8 +151,6 @@ STRINGS = {
         "hint_long_box_i": "回车 / 空格 开始 · 框内不再自动找固定栏 · 拖动可改框 · Esc 取消",
         "hint_long_box_edge": "框压到窗口边缘了：工具栏/状态栏会被逐段拼进长图 · 拖动往里收一点再回车",
         "hint_sel": "点按钮完成 · 方向键微调（Shift=10px，Ctrl=整体移动）· 回车=复制 · 空格=长截图↓ · Esc 取消",
-        "mag_on": "放大镜已开启 · M 键可关",
-        "mag_off": "放大镜已关闭 · M 键可开",
         "long_cancel_btn": "取消",
         "tb_copy": "复制",
         "tb_save": "保存",
@@ -168,8 +166,10 @@ STRINGS = {
         "long_end_up": "已到顶 · 共 {h} px · 正在保存",
         "long_stopped": "已停止 · 共 {h} px · 正在保存",
         "long_noscroll": "这个控件没有响应滚动 · 只能保存当前这一屏",
+        "long_nowheel": "这个窗口不响应滚轮（自定义滚动 / 虚拟列表）· 只能保存当前这一屏",
         "long_periodic": "页面没有滚动，或内容高度重复到无法确定位移 · 只能保存当前这一屏",
         "toast_long_unverified": " · 有一段无法确认对齐，已在前面停下",
+        "toast_long_nowheel": " · 这个窗口不响应滚轮，只保存了当前这一屏",
         "long_edge_up": "已经到顶了，上面没有更多内容 · 先保存当前这一屏",
         "long_edge_down": "已经到底了，下面没有更多内容 · 先保存当前这一屏",
         "long_flip_down": "已到顶 · 自动改为向下截取 · Esc 放弃",
@@ -245,8 +245,6 @@ STRINGS = {
         "hint_long_box_i": "Enter / Space to start · no chrome auto-detect inside the box · drag to adjust · Esc",
         "hint_long_box_edge": "The box touches the window edge, so toolbars/status bars may repeat in the image · drag to inset it",
         "hint_sel": "Click a button · arrows nudge (Shift = 10px, Ctrl = move) · Enter = copy · Space = long ↓ · Esc",
-        "mag_on": "Magnifier on · press M to hide",
-        "mag_off": "Magnifier off · press M to show",
         "long_cancel_btn": "Cancel",
         "tb_copy": "Copy",
         "tb_save": "Save",
@@ -263,6 +261,7 @@ STRINGS = {
         "long_stopped": "stopped · {h} px · saving",
         "long_noscroll": "This control did not scroll · saving the current screen only",
         "long_edge_up": "Already at the top, no more content above · saving the current screen",
+        "long_nowheel": "This window ignores the wheel (custom scrolling / virtual list) · saving the current screen",
         "long_edge_down": "Already at the bottom, no more content below · saving the current screen",
         "long_flip_down": "At the top · switching to downward capture · Esc to cancel",
         "long_flip_up": "At the bottom · switching to upward capture · Esc to cancel",
@@ -307,7 +306,6 @@ def load_config():
         "hotkey_mods": DEFAULT_HOTKEY_MODS,
         "hotkey_vk": DEFAULT_HOTKEY_VK,
         "long_enabled": True,
-        "magnifier": True,
         "theme": "auto",
         "diag_verbose": False,
         "diag_verbose_ts": 0,
@@ -336,10 +334,6 @@ def load_config():
         cfg["long_enabled"] = bool(v)
 
         # 放大镜：默认开。老配置没有这个键，一律走默认值。
-        v = raw.get("magnifier", True)
-        if isinstance(v, str):
-            v = v.strip().lower() not in ("", "0", "false", "no", "off")
-        cfg["magnifier"] = bool(v)
 
         # 主题：auto / light / dark。写坏了就退回 auto（跟随系统）。
         t = raw.get("theme", "auto")
@@ -1105,7 +1099,6 @@ VK_UP = 0x26        # ↑
 VK_DOWN = 0x28      # ↓
 VK_LEFT = 0x25      # ←
 VK_RIGHT = 0x27     # →
-VK_M = 0x4D         # 选区界面里临时开关放大镜
 VK_NEXT = 0x22      # PageDown
 VK_PRIOR = 0x21     # PageUp
 WHEEL_DELTA = 120
@@ -1904,46 +1897,46 @@ def _settings_layout_k(k, work_w=1920, work_h=1040):
     inner = cw - pad * 2
 
     rects = {}
-    y = px(20)
+    y = px(18)
+    gap = px(18)          # 组间距：靠它建立视觉分组，不用画分隔线
 
-    # 保存位置：标签一行，输入框 + 浏览按钮同一行
+    # ---- 保存位置：标签 + 输入框/浏览按钮
     rects[IDC_LBL_DIR] = (pad, y, inner, px(20))
-    y += px(24)
+    y += px(23)
     btn_w = px(84)
-    path_w = max(px(120), inner - btn_w - px(12))
+    path_w = max(px(120), inner - btn_w - px(8))
     rects[IDC_PATH] = (pad, y, path_w, px(26))
-    rects[IDC_BROWSE] = (pad + path_w + px(12), y, btn_w, px(26))
-    y += px(26) + px(22)
+    rects[IDC_BROWSE] = (pad + path_w + px(8), y, btn_w, px(26))
+    y += px(26) + gap
 
-    # 快捷键：标签 + 按钮 + 一句提示同一行，省掉三行只放一个按钮的浪费
+    # ---- 快捷键：标签与按钮同行；提示另起一行给足宽度（原来挤在右侧 176px）
     hk_w = px(150)
     rects[IDC_LBL_HK] = (pad, y + px(5), px(92), px(20))
-    rects[IDC_HOTKEY] = (pad + px(96), y, hk_w, px(30))
-    rects[IDC_HINT] = (pad + px(96) + hk_w + px(10), y + px(5),
-                       max(px(60), inner - px(96) - hk_w - px(10)), px(20))
-    y += px(30) + px(16)
+    rects[IDC_HOTKEY] = (pad + px(92), y, hk_w, px(30))
+    y += px(30) + px(4)
+    rects[IDC_HINT] = (pad, y, inner, px(18))
+    y += px(18) + gap
 
-    # 长截图开关（说明已并进标题，不再单独占一行）
+    # ---- 外观与功能：两个开关（说明已并进标题）
     rects[IDC_LONG] = (pad, y, inner, px(24))
-    y += px(24) + px(6)
-
-    # 主题（三态：勾选=深色 / 未勾=浅色 / 半选=跟随系统）
+    y += px(26)
     rects[IDC_THEME] = (pad, y, inner, px(24))
-    y += px(24) + px(10)
+    y += px(24) + gap
 
-    # 诊断：复选框与「导出」按钮同一行
+    # ---- 诊断：复选框与「导出」同行；隐私说明紧跟其下（必须常驻）
     export_w = px(120)
-    rects[IDC_DIAG] = (pad, y, max(px(160), inner - export_w - px(12)), px(22))
-    rects[IDC_DIAG_EXPORT] = (cw - pad - export_w, y - px(2), export_w, px(26))
-    y += px(22) + px(2)
-    rects[IDC_DIAG_HINT] = (pad + px(18), y, inner - px(18), px(40))
-    y += px(40) + px(16)
+    rects[IDC_DIAG] = (pad, y + px(2), max(px(160), inner - export_w - px(8)),
+                       px(22))
+    rects[IDC_DIAG_EXPORT] = (cw - pad - export_w, y, export_w, px(26))
+    y += px(28)
+    rects[IDC_DIAG_HINT] = (pad + px(18), y, inner - px(18), px(36))
+    y += px(36) + gap
 
-    # 底部按钮：确定在左、取消在右
+    # ---- 底部按钮：确定在左、取消在右
     ok_w, cancel_w, bh = px(88), px(84), px(30)
-    rects[IDC_OK] = (cw - pad - cancel_w - px(10) - ok_w, y, ok_w, bh)
+    rects[IDC_OK] = (cw - pad - cancel_w - px(8) - ok_w, y, ok_w, bh)
     rects[IDC_CANCEL] = (cw - pad - cancel_w, y, cancel_w, bh)
-    y += bh + px(22)
+    y += bh + px(18)
 
     return cw, y, rects
 
@@ -3249,6 +3242,13 @@ class LongShot(object):
             else:
                 shift, x0, x1 = best[2], best[3], best[4]
             if not shift:
+                # 滚轮一格都没让画面动：这个窗口压根不响应滚轮（Electron 虚拟
+                # 滚动、自定义滚动实现等）。再滚下去只是白等，提前认出来。
+                if self.px_per_notch <= 0 and notches >= 6:
+                    self.gaps += 1
+                    self.reason = "nowheel"
+                    log("long no-wheel-response notches=%d" % notches)
+                    break
                 if notches >= self.max_notches or \
                         notches * (self.px_per_notch or 100.0) > self.h * 0.85:
                     self.gaps += 1
@@ -3454,7 +3454,9 @@ class LongShot(object):
             if self.reason == "esc":
                 return None
         if not self.parts:
-            if self.reason == "periodic":
+            if self.reason == "nowheel":
+                self._say("long_nowheel", force=True)
+            elif self.reason == "periodic":
                 self._say("long_periodic", force=True)
             elif self.reason == "end":
                 self._say("long_edge_up" if direction < 0
@@ -4146,7 +4148,6 @@ class SnipApp(object):
         # 长截图还在打磨，允许用户在设置里整个关掉：关了之后工具条只剩
         # 复制/保存，空格和方向键也不再进入长截图，避免踩到边界问题。
         self.long_enabled = self.cfg.get("long_enabled", True)
-        self.magnifier = bool(self.cfg.get("magnifier", True))
         self.theme = resolve_theme(self.cfg)
         self.pal = THEMES.get(self.theme, THEMES["dark"])
         self.diag_verbose = bool(self.cfg.get("diag_verbose"))
@@ -4170,7 +4171,6 @@ class SnipApp(object):
         self.start_pt = None
         self.cur_pt = None
         self.mouse_pt = None       # 最近一次鼠标位置（位图坐标），放大镜/微调用
-        self._mag_key = None       # 放大镜当前画的是哪个点，避免同点重画
         self.dragging = False
         self.need_render = False
         self.last_render = 0.0
@@ -5165,7 +5165,6 @@ class SnipApp(object):
             self.sel = None
             self.sel_kind = ""
             self.tb_hover = None
-            self._mag_key = None
             self.mouse_pt = None
             # 一进来就识别鼠标下的窗口，省掉先动一下鼠标
             try:
@@ -5584,7 +5583,7 @@ class SnipApp(object):
 
         mk("bright")
         mk("dim")
-        for name in ("chrome", "tag", "mag", "tb", "hint"):
+        for name in ("chrome", "tag", "tb", "hint"):
             mk(name, show=False)
         self._ov = ov          # 先挂上，后面 _ov_paint 要用
         _OWN_HWNDS.clear()
@@ -5604,12 +5603,16 @@ class SnipApp(object):
         if not hwnd:
             self._ov_destroy()
             return None
-        user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+        # 输入窗必须用 alpha=1，不能用 0：Windows 会把 alpha=0 的分层窗口
+        # **直接穿透**（系统行为，WM_NCHITTEST 改不了）。实测同位置两个窗口，
+        # alpha=0 的收不到鼠标、alpha=1 的能收到 —— 遮罩「出来了但拖不动」
+        # 就是这个原因。alpha=1 肉眼依然不可见（1/255 不透明度）。
+        user32.SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA)
         self.hwnd = hwnd
         _OWN_HWNDS.add(hwnd)
         # 明确层叠顺序：bright < dim < 装饰 < 放大镜 < 工具条/提示条 < 输入
         # 放大镜压在红框之上，但工具条和提示条要永远看得见（它们是操作入口）。
-        order = ["bright", "dim", "chrome", "tag", "mag", "tb", "hint"]
+        order = ["bright", "dim", "chrome", "tag", "tb", "hint"]
         for name in order:
             st = ov[name]
             if st["hwnd"]:
@@ -5699,99 +5702,6 @@ class SnipApp(object):
         if self.hover_rect:
             return tuple(self.hover_rect)
         return None
-
-    # ------------------------------------------------------------ 放大镜
-    MAG_Z = 8            # 放大倍数
-    MAG_SW = 21          # 取样区域宽（源像素）
-    MAG_SH = 15          # 取样区域高（源像素）
-    MAG_FOOT = 22        # 底部读数条高度
-
-    def _mag_want(self):
-        """放大镜此刻该不该出现。
-
-        只在「正在挑范围」的时候出现：框已经定好、工具条在等点击时收起来，
-        免得挡住按钮；长截图框阶段同理。
-        """
-        if not getattr(self, "magnifier", True) or not self.full:
-            return False
-        if self.long_rect:
-            return False
-        if self.sel and not self.dragging:
-            return False
-        return True
-
-    def _mag_img(self, px, py):
-        """px/py 是屏幕坐标。返回放大镜位图（RGB）。
-
-        取样窗口越界时用黑边补齐——否则贴边选区时放大镜会缺一块，看着像 bug。
-        """
-        Z, SW, SH = self.MAG_Z, self.MAG_SW, self.MAG_SH
-        fw, fh = self.full.size
-        cx, cy = int(px - self.vx), int(py - self.vy)
-        x0, y0 = cx - SW // 2, cy - SH // 2
-        src = Image.new("RGB", (SW, SH), (0, 0, 0))
-        sx0, sy0 = max(0, x0), max(0, y0)
-        sx1, sy1 = min(fw, x0 + SW), min(fh, y0 + SH)
-        if sx1 > sx0 and sy1 > sy0:
-            src.paste(self.full.crop((sx0, sy0, sx1, sy1)), (sx0 - x0, sy0 - y0))
-        zoom = src.resize((SW * Z, SH * Z), Image.NEAREST)
-        bw, foot = 2, self.MAG_FOOT
-        W, H = SW * Z + bw * 2, SH * Z + bw * 2 + foot
-        pal = self.pal
-        img = Image.new("RGB", (W, H), pal["chrome_bg"])
-        img.paste(zoom, (bw, bw))
-        d = ImageDraw.Draw(img)
-        # 像素网格：**只在相邻像素颜色不同处**画线。
-        # 原来每格都画满，在纯色背景（白底文档、聊天窗口）上就是一片灰格子，
-        # 反而把要看的内容盖住了。真正的用途是「数边」—— 只有颜色有变化
-        # 的地方才需要数，纯色区域不需要任何线。
-        src_px = src.load()
-        for i in range(1, SW):
-            for j in range(SH):
-                if src_px[i - 1, j] != src_px[i, j]:
-                    d.line([bw + i * Z, bw + j * Z,
-                            bw + i * Z, bw + j * Z + Z - 1],
-                           fill=(64, 64, 70))
-        for j in range(1, SH):
-            for i in range(SW):
-                if src_px[i, j - 1] != src_px[i, j]:
-                    d.line([bw + i * Z, bw + j * Z,
-                            bw + i * Z + Z - 1, bw + j * Z],
-                           fill=(64, 64, 70))
-        # 准星：十字线 + 中心格描红
-        ccx, ccy = bw + (SW // 2) * Z, bw + (SH // 2) * Z
-        d.line([bw, ccy + Z // 2, W - bw, ccy + Z // 2], fill=ACCENT)
-        d.line([ccx + Z // 2, bw, ccx + Z // 2, bw + SH * Z], fill=ACCENT)
-        d.rectangle([ccx, ccy, ccx + Z - 1, ccy + Z - 1], outline=ACCENT)
-        # 读数：屏幕坐标 + 色值
-        try:
-            r, g, b = self.full.getpixel(
-                (max(0, min(fw - 1, cx)), max(0, min(fh - 1, cy))))
-        except Exception:
-            r = g = b = 0
-        text = "%d, %d  #%02X%02X%02X" % (int(px), int(py), r, g, b)
-        f = _font(12)
-        tb = d.textbbox((0, 0), text, font=f)
-        tx = max(4, (W - (tb[2] - tb[0])) // 2)
-        ty = bw + SH * Z + (foot - (tb[3] - tb[1])) // 2 - tb[1]
-        d.text((tx, ty), text, font=f, fill=pal["chrome_text"])
-        return img
-
-    def _mag_place(self, px, py, w, h):
-        """放大镜贴边自动翻转：默认在光标右下，放不下就换到左边/上边。
-
-        永远不盖住光标本身——放大镜是给「看清光标周围」的，盖住就本末倒置了。
-        """
-        off = 22
-        x = px + off
-        y = py + off
-        if x + w > self.vx + self.vw - 4:
-            x = px - off - w
-        if y + h > self.vy + self.vh - 4:
-            y = py - off - h
-        x = max(self.vx + 4, min(int(x), self.vx + self.vw - w - 4))
-        y = max(self.vy + 4, min(int(y), self.vy + self.vh - h - 4))
-        return x, y
 
     def _ov_layout(self):
         """每帧：压暗层挖洞 + 摆放装饰窗。零像素运算。
@@ -5891,26 +5801,6 @@ class SnipApp(object):
             self._ov_place("hint", bx + self.vx, by + self.vy, bw, bh)
         else:
             self._ov_place("hint", 0, 0, 1, 1, show=False)
-
-        # 6) 放大镜（只在挑范围/拖框时出现；内容跟着光标走）
-        st = ov.get("mag")
-        if st and st.get("hwnd"):
-            mp = self.mouse_pt
-            if self._mag_want() and mp:
-                px, py = int(mp[0] + self.vx), int(mp[1] + self.vy)
-                key = (px, py)
-                if st.get("key") != key or not st["visible"] \
-                        or not st.get("size"):
-                    self._ov_paint("mag", self._mag_img(px, py))
-                    st["key"] = key
-                if st.get("size"):
-                    mw, mh = st["size"]
-                    mx, my = self._mag_place(px, py, mw, mh)
-                    self._ov_place("mag", mx, my, mw, mh)
-                else:
-                    self._ov_place("mag", 0, 0, 1, 1, show=False)
-            else:
-                self._ov_place("mag", 0, 0, 1, 1, show=False)
 
     # ------------------------------------------------------------ 选区手柄
     def _handle_hit(self, pt):
@@ -6684,6 +6574,9 @@ class SnipApp(object):
         elif shot.reason == "unverified":
             note = T("toast_long_unverified")
             level = "warn"
+        elif shot.reason == "nowheel":
+            note = T("toast_long_nowheel")
+            level = "warn"
         self._save_image(out, note, level=level, long=True)
 
     # ------------------------------------------------------------ 消息处理
@@ -6817,9 +6710,6 @@ class SnipApp(object):
                         pass          # 框已定：不再跟着鼠标改高亮，免得看花眼
                     else:
                         self._update_hover(pt)
-                    # 放大镜跟着光标走：每帧都要重画（内容变了，位置也变了）
-                    if self._mag_want():
-                        self.need_render = True
                     return 0
                 if msg == WM_LBUTTONUP:
                     if self.dragging and self.drag_kind:
@@ -6901,13 +6791,6 @@ class SnipApp(object):
                             self._prefill_long()
                         else:
                             self._flash_hint(T("hint_long_off"))
-                    return 0
-                if msg == WM_KEYDOWN and wparam == VK_M:
-                    # 放大镜临时开关：只影响本次截图，不写配置
-                    self.magnifier = not self.magnifier
-                    self._flash_hint(T("mag_on") if self.magnifier
-                                     else T("mag_off"))
-                    self.need_render = True
                     return 0
                 if msg == WM_RBUTTONDOWN:
                     self.cancel_capture()
