@@ -101,85 +101,9 @@ def make_app(full=True):
 
 
 
-# =============================================================== 1. 方向键微调
+# =============================================================== 1. 长截图进度条 + 取消
 print()
-print("== 1. 方向键微调：1px / 10px / 最近边 / 整体移动 / 边界 ==")
-app4 = make_app(full=False)
-app4.vx = app4.vy = 0
-app4.vw, app4.vh = 1920, 1080
-
-
-def nudge_case(sel, mouse, vk, step=1, whole=False):
-    app4.sel = sel
-    app4.mouse_pt = mouse
-    r = app4._nudge_sel(vk, step, whole)
-    return r, tuple(app4.sel)
-
-
-r, s = nudge_case((100, 100, 300, 300), (95, 200), m.VK_LEFT)
-check("1px：左键把左边左移 1px", r and s == (99, 100, 300, 300), "%s" % (s,))
-r, s = nudge_case((100, 100, 300, 300), (95, 200), m.VK_LEFT, 10)
-check("Shift=10px", r and s == (90, 100, 300, 300), "%s" % (s,))
-r, s = nudge_case((100, 100, 300, 300), (305, 200), m.VK_RIGHT, 1)
-check("光标靠右边 → 调的是右边", r and s == (100, 100, 301, 300), "%s" % (s,))
-r, s = nudge_case((100, 100, 300, 300), (200, 95), m.VK_UP, 1)
-check("光标靠上边 → 调的是上边", r and s == (100, 99, 300, 300), "%s" % (s,))
-r, s = nudge_case((100, 100, 300, 300), (200, 305), m.VK_DOWN, 10)
-check("光标靠下边 → 调的是下边", r and s == (100, 100, 300, 310), "%s" % (s,))
-r, s = nudge_case((100, 100, 300, 300), (95, 200), m.VK_LEFT, 1, True)
-check("Ctrl=整体移动，尺寸不变",
-      r and s == (99, 100, 299, 300) and (s[2] - s[0]) == 200, "%s" % (s,))
-r, s = nudge_case((100, 100, 300, 300), (200, 200), m.VK_UP, 10, True)
-check("整体移动同样受屏幕边界约束",
-      r and s == (100, 90, 300, 290), "%s" % (s,))
-# 边界：一直往左推
-app4.sel = (100, 100, 300, 300)
-app4.mouse_pt = (95, 200)
-for _ in range(40):
-    app4._nudge_sel(m.VK_LEFT, 10)
-check("左边界裁到 0，不会出屏", app4.sel[0] == 0, "%s" % (app4.sel,))
-# 最小尺寸：把左边往右推 10 次，每次 10px，必须停在「右边 - 16」
-app4.sel = (100, 100, 130, 130)
-app4.mouse_pt = (95, 115)
-for _ in range(10):
-    app4._nudge_sel(m.VK_RIGHT, 10)
-check("最小边长 16px：左边推到头就停住",
-      app4.sel[2] - app4.sel[0] == 16, "%s" % (app4.sel,))
-# 无选区
-app4.sel = None
-check("没有选区时什么都不做", app4._nudge_sel(m.VK_LEFT, 1) is False)
-check("非方向键被忽略", app4._nudge_sel(m.VK_RETURN, 1) is False)
-
-
-def _broken_nudge(vk, step=1, whole=False):
-    """破坏版：没有最小边长保护，也没有边界裁剪。"""
-    if not app4.sel:
-        return False
-    x1, y1, x2, y2 = app4.sel
-    if vk == m.VK_LEFT:
-        x1 -= step
-    elif vk == m.VK_RIGHT:
-        x1 += step
-    elif vk == m.VK_UP:
-        y1 -= step
-    elif vk == m.VK_DOWN:
-        y2 += step
-    app4.sel = (x1, y1, x2, y2)
-    return True
-
-
-app4.sel = (100, 100, 130, 130)
-app4.mouse_pt = (95, 115)
-for _ in range(10):
-    _broken_nudge(m.VK_RIGHT, 10)
-check("破坏实验：没有最小边长保护会被抓到",
-      (app4.sel[2] - app4.sel[0]) < 16,
-      "破坏版尺寸=%d" % (app4.sel[2] - app4.sel[0]))
-
-
-# =============================================================== 2. 长截图进度条 + 取消
-print()
-print("== 2. 长截图：进度条 / 取消按钮 / 取消链路 ==")
+print("== 1. 长截图：进度条 / 取消按钮 / 取消链路 ==")
 app5 = make_app(full=False)
 W_F, H_F = 400, 300
 img, cy, btn = app5._build_long_frame(W_F, H_F, m.T("long_auto", h=900, n=3),
@@ -300,9 +224,9 @@ check("新 adapter 收到进度", new.calls and new.calls[0][1] == 0.25,
       "%s" % (new.calls,))
 
 
-# =============================================================== 3. Toast 队列
+# =============================================================== 2. Toast 队列
 print()
-print("== 3. Toast：队列顺序 / 去重 / 上限 / 淡入淡出 / 避让任务栏 ==")
+print("== 2. Toast：队列顺序 / 去重 / 上限 / 淡入淡出 / 避让任务栏 ==")
 app6 = make_app(full=False)
 x1, y1, x2, y2 = app6._toast_work_area()
 check("工作区拿到的是任务栏之外的区域",
@@ -404,7 +328,7 @@ check("破坏实验：不排队的实现会被抓到", bad_order != ["A", "B", "
 
 # =============================================================== 6. 源码契约
 print()
-print("== 4. 滚动条真值：pos() / progress() 必须真的读到控件 ==")
+print("== 3. 滚动条真值：pos() / progress() 必须真的读到控件 ==")
 # 回归：SCROLLINFO 结构体曾经漏定义，pos() 抛 NameError 被 except 吞掉，
 # 「位移真值优先」在生产里从未生效（引擎一直在走标定回退）。这里用真实控件钉住。
 u.CreateWindowExW.restype = W.HWND
@@ -554,7 +478,7 @@ if out2 is not None:
           "首行=%d 末行=%d" % (rows2[0], rows2[-1]))
 
 print()
-print("== 5. 抓帧遮挡检查：别的窗口盖住截图区时不能抓错内容 ==")
+print("== 4. 抓帧遮挡检查：别的窗口盖住截图区时不能抓错内容 ==")
 # 真机实测：长截图跑几十秒，中间有别的窗口盖到截图区上，BitBlt 抓回来的就是
 # 别人的内容（抓到了另一个应用的页面，右侧还露着几行正文），后面怎么量都对不上，
 # 只会得到一个「无法确认对齐」的假失败。
@@ -631,7 +555,7 @@ for h in (kid, tgt, other):
         u.DestroyWindow(h)
 
 print()
-print("== 8. 源码契约：关键接线不能被后续改动删掉 ==")
+print("== 6. 源码契约：关键接线不能被后续改动删掉 ==")
 src = open(SNIP, encoding="utf-8").read()
 # 放大镜功能已按用户要求整体移除（纯色背景上满屏网格反而碍眼）：
 # 断言它确实不在了，别让残留代码悄悄回来。
@@ -639,10 +563,17 @@ check("放大镜已彻底移除（无 mag 图层）", '"mag"' not in src)
 check("放大镜方法已删", "_mag_img" not in src and "_mag_want" not in src)
 check("放大镜配置项已删", '"magnifier"' not in src)
 check("M 键开关已删", "VK_M = " not in src and "wparam == VK_M" not in src)
-check("方向键在有选区时走 _nudge_sel",
-      "self._nudge_sel(wparam" in src)
-check("方向键不再直接触发长截图",
+# 方向键微调已按用户要求移除（不实用）。断言它确实不在了。
+check("方向键微调已彻底移除", "_nudge_sel" not in src)
+# 坑：删掉微调分支后方向键会落到「空格」分支触发长截图，必须显式吞掉。
+check("方向键被显式吞掉（不会误触发长截图）",
+      "elif wparam in (VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN):" in src
+      and "方向键微调已按用户要求移除：必须**显式吞掉**" in src)
+check("方向键不再触发长截图",
       "-1 if wparam == VK_UP else 1" not in src)
+check("用户可见文案不再提方向键微调",
+      '"hint_sel": "点按钮完成 · 回车=复制' in src
+      and "arrows nudge" not in src)
 check("提示框带进度与悬停参数",
       "def _build_long_frame(self, w, h, text, side=\"top\", progress=None"
       in src)
@@ -674,7 +605,7 @@ if FAILS:
 
 
 print()
-print("== 6. 输入窗必须永远在所有图层之上（渲染层改动引入的回归）==")
+print("== 5. 输入窗必须永远在所有图层之上（渲染层改动引入的回归）==")
 # 根因：ShowWindow(SW_SHOWNA/SW_SHOWNOACTIVATE) 会把窗口提到 Z 序顶部。
 # 图层靠 WM_NCHITTEST 穿透，但系统路由是「从 Z 序顶层往下找第一个非透明
 # 窗口」—— 图层压到输入窗上面就会抢走全部鼠标消息。表现：遮罩出来了、

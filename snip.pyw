@@ -150,7 +150,7 @@ STRINGS = {
         "hint_long_box": "回车 / 空格 开始长截图 · 拖动可改框 · Esc 取消",
         "hint_long_box_i": "回车 / 空格 开始 · 框内不再自动找固定栏 · 拖动可改框 · Esc 取消",
         "hint_long_box_edge": "框压到窗口边缘了：工具栏/状态栏会被逐段拼进长图 · 拖动往里收一点再回车",
-        "hint_sel": "点按钮完成 · 方向键微调（Shift=10px，Ctrl=整体移动）· 回车=复制 · 空格=长截图↓ · Esc 取消",
+        "hint_sel": "点按钮完成 · 回车=复制 · 空格=长截图↓ · Esc 取消",
         "long_cancel_btn": "取消",
         "tb_copy": "复制",
         "tb_save": "保存",
@@ -244,7 +244,7 @@ STRINGS = {
         "hint_long_box": "Enter / Space to start long capture · drag to adjust the box · Esc to cancel",
         "hint_long_box_i": "Enter / Space to start · no chrome auto-detect inside the box · drag to adjust · Esc",
         "hint_long_box_edge": "The box touches the window edge, so toolbars/status bars may repeat in the image · drag to inset it",
-        "hint_sel": "Click a button · arrows nudge (Shift = 10px, Ctrl = move) · Enter = copy · Space = long ↓ · Esc",
+        "hint_sel": "Click a button · Enter = copy · Space = long ↓ · Esc",
         "long_cancel_btn": "Cancel",
         "tb_copy": "Copy",
         "tb_save": "Save",
@@ -2290,7 +2290,7 @@ def find_scroll_shift(sig_a, sig_b, min_shift=4, max_ratio=0.94,
     得一票；真实位移会拿到压倒性票数。这样对「顶部有固定栏」「光标闪烁」
     这类干扰都不敏感，也不需要事先知道滚动步长。
 
-    min_shift 默认 4 而不是 12：高精度滚轮、平滑滚动、方向键微调一次可能
+    min_shift 默认 4 而不是 12：高精度滚轮、平滑滚动、一次滚动可能
     只挪几个像素，门槛太高就会出现「滚了但完全不拼」。
     max_ratio 允许位移到窗口高度的 94%，滚得快时重叠很少也尽量接上，
     而不是直接判 0 丢掉（丢了就再也对不上了）。
@@ -5851,60 +5851,6 @@ class SnipApp(object):
         ny2 = min(self.vy + self.vh, ny2)
         self.sel = (nx1, ny1, nx2, ny2)
 
-    def _nudge_sel(self, vk, step=1, whole=False):
-        """方向键微调选区。返回是否真的调了。
-
-        默认移动「离光标最近的那条边」——你把鼠标停在哪个角，就是想调那个角。
-        whole=True（Ctrl）时整体平移。step 由 Shift 决定：1 或 10。
-
-        最小边长 16px，且四条边都不会被推出虚拟屏幕。
-        """
-        if not self.sel:
-            return False
-        dx = dy = 0
-        if vk == VK_LEFT:
-            dx = -step
-        elif vk == VK_RIGHT:
-            dx = step
-        elif vk == VK_UP:
-            dy = -step
-        elif vk == VK_DOWN:
-            dy = step
-        else:
-            return False
-        step = max(1, int(step))
-        x1, y1, x2, y2 = [int(v) for v in self.sel]
-        vx, vy = self.vx, self.vy
-        vx2, vy2 = vx + self.vw, vy + self.vh
-        MIN = 16
-        if whole:
-            w, h = x2 - x1, y2 - y1
-            nx1 = min(max(vx, x1 + dx), max(vx, vx2 - w))
-            ny1 = min(max(vy, y1 + dy), max(vy, vy2 - h))
-            self.sel = (nx1, ny1, nx1 + w, ny1 + h)
-            self.need_render = True
-            return True
-        mp = self.mouse_pt
-        mx = (mp[0] + vx) if mp else (x1 + x2) // 2
-        my = (mp[1] + vy) if mp else (y1 + y2) // 2
-        if dx:
-            # 只在同轴的两条边里挑：按左右就调左右边，不去动上下
-            if abs(mx - x1) <= abs(mx - x2):
-                nx1 = min(max(vx, x1 + dx), x2 - MIN)
-                self.sel = (nx1, y1, x2, y2)
-            else:
-                nx2 = max(min(vx2, x2 + dx), x1 + MIN)
-                self.sel = (x1, y1, nx2, y2)
-        else:
-            if abs(my - y1) <= abs(my - y2):
-                ny1 = min(max(vy, y1 + dy), y2 - MIN)
-                self.sel = (x1, ny1, x2, y2)
-            else:
-                ny2 = max(min(vy2, y2 + dy), y1 + MIN)
-                self.sel = (x1, y1, x2, ny2)
-        self.need_render = True
-        return True
-
     def render(self):
         """选区界面的每帧刷新：只改窗口区域和装饰窗位置，不重画像素。"""
         if not self.full:
@@ -6765,9 +6711,9 @@ class SnipApp(object):
                                                     VK_UP, VK_DOWN,
                                                     VK_LEFT, VK_RIGHT):
                     # 有选区：回车=复制，空格=长截图↓，Shift+空格=长截图↑，
-                    #         方向键=微调（1px，Shift=10px，Ctrl=整体移动）
+                    #         方向键不做任何事（微调功能已按用户要求移除）
                     # 没选区：空格仍是老的「出预填长截图框」；长截图框已出时
-                    #         回车/空格/方向键=确认开截
+                    #         回车/空格=确认开截
                     if self.long_rect:
                         self._confirm_long()
                     elif self.sel:
@@ -6775,11 +6721,9 @@ class SnipApp(object):
                             self.action = "copy_sel"
                             user32.DestroyWindow(hwnd)
                         elif wparam in (VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN):
-                            shift = bool(user32.GetAsyncKeyState(VK_SHIFT)
-                                         & 0x8000)
-                            ctrl = bool(user32.GetAsyncKeyState(VK_CONTROL)
-                                        & 0x8000)
-                            self._nudge_sel(wparam, 10 if shift else 1, ctrl)
+                            # 方向键微调已按用户要求移除：必须**显式吞掉**，
+                            # 否则会落到下面的分支被当成「空格」触发长截图。
+                            return 0
                         elif not self.long_enabled:
                             self._flash_hint(T("hint_long_off"))
                         elif user32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
