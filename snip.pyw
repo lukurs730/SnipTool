@@ -1634,6 +1634,33 @@ gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
 gdi32.DeleteDC.argtypes = [wintypes.HDC]
 gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
 gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+user32.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int,
+                             ctypes.POINTER(wintypes.RECT), wintypes.UINT]
+gdi32.GetTextExtentPoint32W.argtypes = [wintypes.HDC, wintypes.LPCWSTR,
+                                        ctypes.c_int,
+                                        ctypes.POINTER(wintypes.SIZE)]
+gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+DT_SINGLELINE = 0x0020
+DT_VCENTER = 0x0004
+DT_LEFT = 0x0000
+TRANSPARENT_BK = 1
+gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
+user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT),
+                            wintypes.HBRUSH]
+gdi32.CreateRectRgn.restype = wintypes.HRGN
+gdi32.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int]
+gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, ctypes.c_int]
+gdi32.CombineRgn.restype = ctypes.c_int
+gdi32.CombineRgn.argtypes = [wintypes.HRGN, wintypes.HRGN, wintypes.HRGN,
+                             ctypes.c_int]
+user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF,
+                                             ctypes.c_ubyte, wintypes.DWORD]
 gdi32.BitBlt.restype = wintypes.BOOL
 gdi32.BitBlt.argtypes = [
     wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -1645,6 +1672,11 @@ gdi32.GetDIBits.argtypes = [
     ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), wintypes.UINT,
 ]
 SRCCOPY = 0x00CC0020
+RGN_OR = 2
+RGN_DIFF = 4
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+LWA_ALPHA = 0x00000002
 DIB_RGB_COLORS = 0
 
 kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
@@ -1840,6 +1872,49 @@ def monitor_rect_at(px, py):
     return None
 
 
+class PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [("hdc", wintypes.HDC), ("fErase", wintypes.BOOL),
+                ("rcPaint", wintypes.RECT), ("fRestore", wintypes.BOOL),
+                ("fIncUpdate", wintypes.BOOL),
+                ("rgbReserved", ctypes.c_ubyte * 32)]
+
+
+# 图层窗口 -> 它的缓存 DC。系统重绘（移动、重新显示、区域变化）时，
+# WndProc 从缓存 DC 整块贴回去，这样内容永远不会被擦掉。
+_LAYER_STATE = {}
+
+
+
+def _layer_wndproc(hwnd, msg, wparam, lparam):
+    if msg == WM_PAINT:
+        ps = PAINTSTRUCT()
+        hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+        st = _LAYER_STATE.get(hwnd)
+        if st:
+            if st.get("draw"):
+                # 用 GDI 直接画（红框环 + 手柄）：不生成位图，尺寸每帧变也不怕
+                try:
+                    st["draw"](hdc)
+                except Exception:
+                    pass
+            elif st.get("dc"):
+                w, h = st["size"]
+                gdi32.BitBlt(hdc, 0, 0, w, h, st["dc"], 0, 0, SRCCOPY)
+        user32.EndPaint(hwnd, ctypes.byref(ps))
+        return 0
+    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+# 回调对象必须一直持有引用：RegisterClassExW 只存了指针，临时对象被回收
+# 之后类里就是悬空指针，窗口一创建就会崩。
+_LAYER_WNDPROC = ctypes.WINFUNCTYPE(
+    LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+    wintypes.LPARAM)(_layer_wndproc)
+
+# 选区界面自己的分层窗口（明亮层/压暗层/装饰窗/输入窗）。命中测试必须跳过
+# 它们，否则悬停高亮会一直选中我们自己的层，而不是用户想截的那个窗口。
+_OWN_HWNDS = set()
+
+
 def hit_test_window(px, py):
     """按 Z 序找鼠标点下最上层的可见窗口，返回 (hwnd, rect, title, cls)。
 
@@ -1850,6 +1925,8 @@ def hit_test_window(px, py):
 
     def _cb(hwnd, _lp):
         try:
+            if hwnd in _OWN_HWNDS:
+                return True
             cls = _win_class(hwnd)
             if cls in _SKIP_CLASSES:
                 return True
@@ -3997,24 +4074,12 @@ class SnipApp(object):
             except Exception:
                 pass
 
-            hwnd = self._create_window(
-                self.vw, self.vh, self.vx, self.vy,
-                WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-                self.hcursor, title=self.WND_OVERLAY,
-            )
-            if not hwnd:
-                return
-            self.hwnd = hwnd
-            self._paint(hwnd, self.dark, self.vx, self.vy)
-            self._frame = self.dark.copy()
+            self.drag_kind = None
+            self.drag_sel0 = None
+            self.drag_start = None
+            self._frame = None
             self._prev_rects = []
-            user32.ShowWindow(hwnd, SW_SHOW)
-            user32.SetForegroundWindow(hwnd)
-            user32.SetFocus(hwnd)
-            user32.SetWindowPos(
-                hwnd, wintypes.HWND(HWND_TOPMOST), self.vx, self.vy,
-                self.vw, self.vh, 0x0040,
-            )
+            self._ov_create()
         except Exception:
             log("start_capture error:\n" + traceback.format_exc())
             self._cleanup_capture()
@@ -4069,7 +4134,7 @@ class SnipApp(object):
             self._elem_cache[key] = el
         return el
 
-    def _draw_tag(self, img, text, x, y):
+    def _tag_img(self, text):
         def build():
             f = _font(13)
             probe = ImageDraw.Draw(Image.new("RGB", (4, 4)))
@@ -4079,14 +4144,9 @@ class SnipApp(object):
             ImageDraw.Draw(el).text((6, 4 - tb[1]), text, font=f,
                                     fill=(255, 255, 255))
             return el
-        el = self._cached(("tag", text), build)
-        lx, ly = x, y - el.height - 4
-        if ly < 2:
-            lx, ly = x + 6, y + 6
-        img.paste(el, (lx, ly))
-        return (lx, ly, lx + el.width, ly + el.height)
+        return self._cached(("tag", text), build)
 
-    def _draw_hint(self, img, text, accent=False):
+    def _hint_img(self, text, accent=False):
         def build():
             f = _font(14)
             probe = ImageDraw.Draw(Image.new("RGB", (4, 4)))
@@ -4094,24 +4154,20 @@ class SnipApp(object):
             tw, th = tb[2] - tb[0], tb[3] - tb[1]
             pad_x, pad_y = 16, 11
             bw, bh = tw + pad_x * 2, th + pad_y * 2
-            el = Image.new("RGBA", (bw + 1, bh + 1), (0, 0, 0, 0))
+            el = Image.new("RGB", (bw + 1, bh + 1), (28, 28, 30))
             dd = ImageDraw.Draw(el)
             dd.rounded_rectangle([0, 0, bw, bh], radius=9,
                                  fill=(176, 42, 44) if accent else (28, 28, 30))
             dd.text((pad_x, pad_y - tb[1]), text, font=f, fill=(245, 245, 248))
             return el
-        el = self._cached(("hint", text, accent), build)
-        bx = max(8, (img.width - el.width) // 2)
-        by = max(8, img.height - el.height - 72)
-        img.paste(el, (bx, by), el)
-        return (bx, by, bx + el.width, by + el.height)
+        return self._cached(("hint", text, accent), build)
 
     # ------------------------------------------------------------ 选区工具条
     def _toolbar_layout(self):
         """工具条的 (背景矩形, [(动作, 文案, 按钮矩形)])，都算在位图坐标里。
 
         优先贴在框的下方；下方放不下就翻到上方；实在没地方就贴屏幕边。
-        工具条只在选区层里画，开截之前选区层就销毁了，不会进画面。
+        工具条只在选区层里出现，开截之前选区层就销毁了，不会进画面。
         """
         items = [
             ("copy", T("tb_copy"), 56),
@@ -4150,18 +4206,15 @@ class SnipApp(object):
                 return key
         return None
 
-    def _draw_toolbar(self, img):
-        box, rects = self._toolbar_layout()
-        x, y, w, h = box
-        labels = tuple((k, l) for k, l, _ in rects)
-        hover = self.tb_hover
+    def _toolbar_img(self, box, rects, hover):
+        tw, th = box[2], box[3]
 
         def build():
-            el = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            el = Image.new("RGB", (tw, th), (28, 28, 30))
             dd = ImageDraw.Draw(el)
-            dd.rounded_rectangle([0, 0, w - 1, h - 1], radius=10,
-                                 fill=(28, 28, 30, 244),
-                                 outline=(96, 96, 102, 255), width=1)
+            dd.rounded_rectangle([0, 0, tw - 1, th - 1], radius=10,
+                                 fill=(28, 28, 30),
+                                 outline=(96, 96, 102), width=1)
             f = _font(13)
             for key, label, (bx, by, bw, bh) in rects:
                 hot = (key == hover)
@@ -4169,7 +4222,7 @@ class SnipApp(object):
                     fill = (200, 54, 56) if hot else (168, 42, 44)
                 else:
                     fill = (86, 86, 92) if hot else (56, 56, 60)
-                lx, ly = bx - x, by - y
+                lx, ly = bx - box[0], by - box[1]
                 dd.rounded_rectangle([lx, ly, lx + bw - 1, ly + bh - 1],
                                      radius=7, fill=fill)
                 tb = dd.textbbox((0, 0), label, font=f)
@@ -4177,83 +4230,283 @@ class SnipApp(object):
                          ly + (bh - (tb[3] - tb[1])) // 2 - tb[1]),
                         label, font=f, fill=(245, 245, 248))
             return el
-        el = self._cached(("tb", labels, hover), build)
-        img.paste(el, (x, y), el)
-        return (x, y, x + w, y + h)
+        labels = tuple((k, l) for k, l, _ in rects)
+        return self._cached(("tb", labels, hover, tw, th), build)
 
-    def render(self):
-        if not self.full or self._frame is None:
+    # ------------------------------------------------------------ 分层叠加层
+    OV_M = 9            # 装饰窗相对选区的外扩（给手柄留位置）
+    OV_HANDLE = 9       # 手柄边长
+
+    def _ov_new_dc(self, w, h):
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = BI_RGB
+        bits = ctypes.c_void_p()
+        hbmp = gdi32.CreateDIBSection(self.hdc_screen, ctypes.byref(bmi),
+                                      DIB_RGB_COLORS, ctypes.byref(bits),
+                                      None, 0)
+        if not hbmp:
+            return None
+        dc = gdi32.CreateCompatibleDC(self.hdc_screen)
+        old = gdi32.SelectObject(dc, hbmp)
+        return dict(dc=dc, bmp=hbmp, bits=bits, old=old, size=(w, h))
+
+    @staticmethod
+    def _ov_free_dc(st):
+        if not st or not st.get("dc"):
             return
-        # 持久工作帧：只把上一帧画过的地方恢复成压暗底图，不再整屏拷贝
-        # （整屏 dark.copy() 在 1080p 要 3ms、3840 宽双屏要 7ms）
-        img = self._frame
-        d = ImageDraw.Draw(img)
-        rects = []          # 这一帧实际动过的区域，_paint 只重画它们
-        for (x0, y0, x1, y1) in self._prev_rects:
-            x0 = max(0, min(img.width, int(x0)))
-            x1 = max(0, min(img.width, int(x1)))
-            y0 = max(0, min(img.height, int(y0)))
-            y1 = max(0, min(img.height, int(y1)))
-            if x1 > x0 and y1 > y0:
-                img.paste(self.dark.crop((x0, y0, x1, y1)), (x0, y0))
+        gdi32.SelectObject(st["dc"], st["old"])
+        gdi32.DeleteDC(st["dc"])
+        gdi32.DeleteObject(st["bmp"])
+        st.update(dc=None, bmp=None, bits=None, old=None, size=None)
 
-        if self.dragging and self.drag_mode:
-            bbox = self._bbox()
-            if bbox:
-                x1, y1, x2, y2 = bbox
-                if x2 - x1 > 0 and y2 - y1 > 0:
-                    img.paste(self.full.crop(bbox), (x1, y1))
-                    d.rectangle([x1, y1, x2 - 1, y2 - 1], outline=ACCENT, width=2)
-                    rects.append((x1 - 4, y1 - 4, x2 + 4, y2 + 4))
-                    rects.append(self._draw_tag(
-                        img, "%d × %d" % (x2 - x1, y2 - y1), x1, y1))
-        elif self.sel:
-            r = self._rect_rel(self.sel)
-            if r[2] > r[0] and r[3] > r[1]:
-                # 框已定：整块恢复亮度，工具条贴在框外
-                img.paste(self.full.crop(r), (r[0], r[1]))
-                d.rectangle([r[0], r[1], r[2] - 1, r[3] - 1],
-                            outline=ACCENT, width=2)
-                rects.append((r[0] - 4, r[1] - 4, r[2] + 4, r[3] + 4))
-                rects.append(self._draw_tag(
-                    img, "%d × %d" % (r[2] - r[0], r[3] - r[1]), r[0], r[1]))
-        elif self.long_rect:
-            x, y, w, h = self.long_rect
-            r = self._rect_rel((x, y, x + w, y + h))
-            if r[2] > r[0] and r[3] > r[1]:
-                # 待确认的长截图框：亮起来 + 红框，尺寸直接标出来
-                img.paste(self.full.crop(r), (r[0], r[1]))
-                d.rectangle([r[0], r[1], r[2] - 1, r[3] - 1],
-                            outline=ACCENT, width=2)
-                rects.append((r[0] - 4, r[1] - 4, r[2] + 4, r[3] + 4))
-                rects.append(self._draw_tag(
-                    img, "%d × %d  长截图" % (r[2] - r[0], r[3] - r[1]),
-                    r[0], r[1]))
-        elif self.hover_rect:
-            r = self._rect_rel(self.hover_rect)
-            x1, y1, x2, y2 = r
-            if x2 - x1 > 0 and y2 - y1 > 0:
-                # 选区恢复原亮度，四周压暗 —— 一眼看出截的是哪块
-                img.paste(self.full.crop(r), (x1, y1))
-                d.rectangle([x1, y1, x2 - 1, y2 - 1], outline=ACCENT, width=2)
-                rects.append((x1 - 4, y1 - 4, x2 + 4, y2 + 4))
-                rects.append(self._draw_tag(
-                    img, "%d × %d" % (x2 - x1, y2 - y1), x1, y1))
+    def _ov_paint(self, name, img):
+        """把 img 贴进某个装饰窗；尺寸变了就重建它的内存 DC。"""
+        st = self._ov[name]
+        if st["dc"] is None or st["size"] != img.size:
+            self._ov_free_dc(st)
+            new = self._ov_new_dc(img.size[0], img.size[1])
+            if not new:
+                return
+            st.update(new)
+        data = img.convert("RGBA").tobytes("raw", "BGRA")
+        ctypes.memmove(st["bits"], data, len(data))
+        hdc = user32.GetDC(st["hwnd"])
+        w, h = st["size"]
+        gdi32.BitBlt(hdc, 0, 0, w, h, st["dc"], 0, 0, SRCCOPY)
+        user32.ReleaseDC(st["hwnd"], hdc)
 
-        note = None
+    def _ov_place(self, name, x, y, w, h, show=True):
+        """摆放装饰窗。位置没变就什么都不做——SetWindowPos 会触发 DWM 合成，
+        每帧对四个窗各调一次是白花的开销。"""
+        st = self._ov[name]
+        if not show:
+            if st["visible"]:
+                user32.ShowWindow(st["hwnd"], SW_HIDE)
+                st["visible"] = False
+                st["pos"] = None
+            return
+        pos = (int(x), int(y), int(w), int(h))
+        if st.get("pos") != pos:
+            user32.SetWindowPos(st["hwnd"], None, pos[0], pos[1], pos[2],
+                                pos[3], SWP_NOZORDER | SWP_NOACTIVATE)
+            st["pos"] = pos
+        if not st["visible"]:
+            user32.ShowWindow(st["hwnd"], SW_SHOWNA)
+            st["visible"] = True
+
+    @staticmethod
+    def _ov_round_rgn(w, h, r):
+        return gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2)
+
+    def _ov_handle_points(self, w, h):
+        M = self.OV_M
+        xs = [M, M + w // 2, M + w]
+        ys = [M, M + h // 2, M + h]
+        pts = []
+        for i, x in enumerate(xs):
+            for j, y in enumerate(ys):
+                if i == 1 and j == 1:
+                    continue          # 正中间不是手柄
+                pts.append((x, y))
+        return pts
+
+    def _ov_tag_draw(self, text):
+        """尺寸标签用 GDI 画：返回 (宽, 高, 绘制回调)。"""
+        sz = wintypes.SIZE(0, 0)
+        try:
+            gdi32.GetTextExtentPoint32W(self.hdc_screen, text, len(text),
+                                        ctypes.byref(sz))
+        except Exception:
+            pass
+        tw = max(24, sz.cx + 13)
+        th = 22
+        accent = ACCENT[0] | (ACCENT[1] << 8) | (ACCENT[2] << 16)
+        font = getattr(self, "hfont", None)
+
+        def draw(hdc):
+            b = gdi32.CreateSolidBrush(accent)
+            rc = wintypes.RECT(0, 0, tw, th)
+            user32.FillRect(hdc, ctypes.byref(rc), b)
+            gdi32.DeleteObject(b)
+            old = None
+            if font:
+                old = gdi32.SelectObject(hdc, font)
+            gdi32.SetBkMode(hdc, TRANSPARENT_BK)
+            gdi32.SetTextColor(hdc, 0x00FFFFFF)
+            rct = wintypes.RECT(6, 0, tw - 6, th)
+            user32.DrawTextW(hdc, text, -1, ctypes.byref(rct),
+                             DT_LEFT | DT_VCENTER | DT_SINGLELINE)
+            if old:
+                gdi32.SelectObject(hdc, old)
+        return tw, th, draw
+
+    def _ov_chrome_draw(self, w, h, handles):
+        """返回 GDI 绘制回调：红框环 + 8 个手柄。零位图分配。"""
+        M = self.OV_M
+        half = self.OV_HANDLE // 2
+        pts = self._ov_handle_points(w, h) if handles else []
+        ring = [(M - 2, M - 2, w + 4, 2), (M - 2, M + h, w + 4, 2),
+                (M - 2, M, 2, h), (M + w, M, 2, h)]
+        accent = ACCENT[0] | (ACCENT[1] << 8) | (ACCENT[2] << 16)
+        white = 0x00FFFFFF
+        dark = 40 | (40 << 8) | (46 << 16)
+
+        def draw(hdc):
+            b = gdi32.CreateSolidBrush(accent)
+            for (x, y, rw, rh) in ring:
+                rc = wintypes.RECT(x, y, x + rw, y + rh)
+                user32.FillRect(hdc, ctypes.byref(rc), b)
+            gdi32.DeleteObject(b)
+            if not pts:
+                return
+            bd = gdi32.CreateSolidBrush(dark)
+            bw = gdi32.CreateSolidBrush(white)
+            for (hx, hy) in pts:
+                rc = wintypes.RECT(hx - half - 1, hy - half - 1,
+                                   hx + half + 2, hy + half + 2)
+                user32.FillRect(hdc, ctypes.byref(rc), bd)
+                rc2 = wintypes.RECT(hx - half, hy - half,
+                                    hx + half + 1, hy + half + 1)
+                user32.FillRect(hdc, ctypes.byref(rc2), bw)
+            gdi32.DeleteObject(bd)
+            gdi32.DeleteObject(bw)
+        return draw
+
+    def _ov_chrome_rgn(self, w, h, handles):
+        """装饰窗区域 = 红框环（外框减内框）∪ 8 个手柄。区域交给系统接管。"""
+        M = self.OV_M
+        outer = gdi32.CreateRectRgn(0, 0, w + 2 * M, h + 2 * M)
+        inner = gdi32.CreateRectRgn(M, M, M + w, M + h)
+        ring = gdi32.CreateRectRgn(0, 0, 0, 0)
+        gdi32.CombineRgn(ring, outer, inner, RGN_DIFF)
+        gdi32.DeleteObject(outer)
+        gdi32.DeleteObject(inner)
+        if not handles:
+            return ring
+        half = self.OV_HANDLE // 2
+        acc = ring
+        for (hx, hy) in self._ov_handle_points(w, h):
+            r = gdi32.CreateRectRgn(hx - half, hy - half,
+                                    hx + half + 1, hy + half + 1)
+            new = gdi32.CreateRectRgn(0, 0, 0, 0)
+            gdi32.CombineRgn(new, acc, r, RGN_OR)
+            gdi32.DeleteObject(r)
+            if acc is not ring:
+                gdi32.DeleteObject(acc)
+            acc = new
+        if acc is not ring:
+            gdi32.DeleteObject(ring)
+        return acc
+
+    LAYER_CLS = "SnipToolLayer"
+
+    def _register_layer_class(self):
+        """图层窗口专用类：hbrBackground = NULL，DefWindowProc 不处理 WM_PAINT。
+
+        用系统 STATIC 类会被它在重绘时擦掉背景——我们 BitBlt 上去的压暗层、
+        工具条内容会被抹掉。这是不擦背景的专用类存在的唯一理由。
+        """
+        if getattr(self, "_layer_cls_ok", False):
+            return True
+        wc = WNDCLASSEX()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEX)
+        wc.style = 0
+        wc.lpfnWndProc = _LAYER_WNDPROC
+        wc.hInstance = kernel32.GetModuleHandleW(None)
+        wc.hbrBackground = None
+        wc.lpszClassName = self.LAYER_CLS
+        if not user32.RegisterClassExW(ctypes.byref(wc)):
+            err = ctypes.get_last_error()
+            if err != 1410:          # 1410 = 类已注册
+                log("RegisterClassEx failed for layer: %s" % err)
+                return False
+        self._layer_cls_ok = True
+        return True
+
+    def _ov_create(self):
+        """建好全部叠加层窗口。输入窗沿用 self.hwnd（WndProc/光标/焦点不变）。"""
+        self._ov_destroy()
+        if not self._register_layer_class():
+            return None
+        ov = {}
+
+        def mk(name, show=True):
+            hwnd = user32.CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW, self.LAYER_CLS, "",
+                WS_POPUP | (WS_VISIBLE if show else 0),
+                self.vx, self.vy, self.vw, self.vh, None, None,
+                kernel32.GetModuleHandleW(None), None)
+            ov[name] = dict(hwnd=hwnd, dc=None, bmp=None, bits=None, old=None,
+                            size=None, key=None, visible=bool(show))
+            return hwnd
+
+        mk("bright")
+        mk("dim")
+        for name in ("chrome", "tag", "tb", "hint"):
+            mk(name, show=False)
+        self._ov = ov          # 先挂上，后面 _ov_paint 要用
+        _OWN_HWNDS.clear()
+        _LAYER_STATE.clear()
+        for st in ov.values():
+            if st["hwnd"]:
+                _OWN_HWNDS.add(st["hwnd"])
+                _LAYER_STATE[st["hwnd"]] = st
+        # 两个整屏层各画一次，之后不再碰
+        self._ov_paint("bright", self.full)
+        self._ov_paint("dim", self.dark)
+        # 输入窗：全屏透明，只收鼠标键盘
+        hwnd = self._create_window(
+            self.vw, self.vh, self.vx, self.vy,
+            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+            self.hcursor, title=self.WND_OVERLAY)
+        if not hwnd:
+            self._ov_destroy()
+            return None
+        user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+        self.hwnd = hwnd
+        _OWN_HWNDS.add(hwnd)
+        # 明确层叠顺序：bright < dim < 装饰 < 输入
+        order = ["bright", "dim", "chrome", "tag", "tb", "hint"]
+        for name in order:
+            st = ov[name]
+            if st["hwnd"]:
+                user32.SetWindowPos(st["hwnd"], wintypes.HWND(HWND_TOPMOST),
+                                    self.vx, self.vy, self.vw, self.vh,
+                                    SWP_NOACTIVATE)
+        user32.ShowWindow(hwnd, SW_SHOW)
+        user32.SetForegroundWindow(hwnd)
+        user32.SetFocus(hwnd)
+        user32.SetWindowPos(hwnd, wintypes.HWND(HWND_TOPMOST), self.vx, self.vy,
+                            self.vw, self.vh, 0x0040)
+        return hwnd
+
+    def _ov_destroy(self):
+        ov = getattr(self, "_ov", None)
+        _OWN_HWNDS.clear()
+        _LAYER_STATE.clear()
+        if not ov:
+            return
+        for st in ov.values():
+            self._ov_free_dc(st)
+            if st.get("hwnd"):
+                user32.DestroyWindow(st["hwnd"])
+        self._ov = {}
+
+    def _hint_state(self):
+        """当前该显示哪条提示（文案, 是否强调）。"""
         if self.hint_note and time.time() < self.hint_note_until:
-            note = self.hint_note
-        if note:
-            rects.append(self._draw_hint(img, note, accent=True))
-        elif self.dragging and self.drag_mode:
-            rects.append(self._draw_hint(img, T("hint_drag")))
-        elif self.long_rect:
+            return self.hint_note, True
+        if self.dragging and self.drag_mode:
+            return T("hint_drag"), False
+        if self.long_rect:
             key = "hint_long_box"
             if self.long_edited:
                 key = "hint_long_box_i"
-                # 只做几何判断：框是否压到了窗口客户区的上/下边缘。压到边缘
-                # 就意味着把工具栏/状态栏圈进了截图区，它们不跟着滚，会被
-                # 逐段拼进长图。这里只提醒，不擅自裁剪——框是用户画的。
                 cr = (self._client_rect(self.hover[0])
                       if self.hover and self.hover[0] else None)
                 if cr:
@@ -4261,21 +4514,180 @@ class SnipApp(object):
                     if (abs(by - cr[1]) <= 3
                             or abs(by + bh2 - (cr[1] + cr[3])) <= 3):
                         key = "hint_long_box_edge"
-            rects.append(self._draw_hint(img, T(key), accent=True))
-        elif self.hover_rect:
-            rects.append(self._draw_hint(img, T("hint_window")))
-        else:
-            rects.append(self._draw_hint(img, T("hint_free")))
+            return T(key), True
+        if self.hover_rect:
+            return T("hint_window"), False
+        return T("hint_free"), False
 
-        # 工具条最后画：它是唯一的操作入口，不能被提示条盖住
+    def _ov_hole(self):
+        """当前该亮起来的矩形（屏幕坐标），没有就返回 None。"""
+        if self.dragging and self.drag_mode and not self.drag_kind:
+            b = self._bbox()
+            if b and b[2] > b[0] and b[3] > b[1]:
+                return (b[0] + self.vx, b[1] + self.vy,
+                        b[2] + self.vx, b[3] + self.vy)
         if self.sel:
-            rects.append(self._draw_toolbar(img))
+            return tuple(self.sel)
+        if self.long_rect:
+            x, y, w, h = self.long_rect
+            return (x, y, x + w, y + h)
+        if self.hover_rect:
+            return tuple(self.hover_rect)
+        return None
 
-        # 脏区 = 上一帧画过的 + 这一帧画的：选区缩小或移走时旧区域要重新
-        # 压暗；只重画这些区域，其余沿用 DIB 里已有的内容。
-        self._paint(self.hwnd, img, self.vx, self.vy,
-                    self._prev_rects + rects)
-        self._prev_rects = rects
+    def _ov_layout(self):
+        """每帧：压暗层挖洞 + 摆放装饰窗。零像素运算。
+
+        注意「从隐藏变为显示」时必须重画：窗口被隐藏再显示时，系统可能已经
+        丢掉它的内容，而缓存键没变就会跳过重绘，结果是空白窗口。
+        """
+        ov = self._ov
+        if not ov or not ov.get("dim", {}).get("hwnd"):
+            return
+        hole = self._ov_hole()
+
+        # 1) 压暗层挖洞
+        rgn = gdi32.CreateRectRgn(0, 0, self.vw, self.vh)
+        if hole:
+            inner = gdi32.CreateRectRgn(
+                int(hole[0] - self.vx), int(hole[1] - self.vy),
+                int(hole[2] - self.vx), int(hole[3] - self.vy))
+            gdi32.CombineRgn(rgn, rgn, inner, RGN_DIFF)
+            gdi32.DeleteObject(inner)
+        user32.SetWindowRgn(ov["dim"]["hwnd"], rgn, True)
+
+        # 2) 红框 + 手柄
+        if hole:
+            x1, y1, x2, y2 = [int(v) for v in hole]
+            w, h = max(1, x2 - x1), max(1, y2 - y1)
+            handles = bool(self.sel)
+            st = ov["chrome"]
+            key = (w, h, handles)
+            M = self.OV_M
+            self._ov_place("chrome", x1 - M, y1 - M, w + 2 * M, h + 2 * M)
+            if st["key"] != key or not st["visible"]:
+                # 内容用 GDI 现画（不分配位图），这里只更新绘制回调与区域
+                self._ov_free_dc(st)
+                st["size"] = (w + 2 * M, h + 2 * M)
+                st["draw"] = self._ov_chrome_draw(w, h, handles)
+                user32.SetWindowRgn(st["hwnd"],
+                                    self._ov_chrome_rgn(w, h, handles), True)
+                st["key"] = key
+                user32.InvalidateRect(st["hwnd"], None, True)
+        else:
+            self._ov_place("chrome", 0, 0, 1, 1, show=False)
+
+        # 3) 尺寸标签（拖框时数字每帧都变，用 GDI 现画，不生成位图）
+        if hole:
+            w, h = int(hole[2] - hole[0]), int(hole[3] - hole[1])
+            label = "%d × %d" % (w, h)
+            if self.long_rect:
+                label += "  长截图"
+            st = ov["tag"]
+            if st["key"] != label or not st["visible"]:
+                self._ov_free_dc(st)
+                tw, th, draw = self._ov_tag_draw(label)
+                st["size"] = (tw, th)
+                st["draw"] = draw
+                st["key"] = label
+                user32.InvalidateRect(st["hwnd"], None, True)
+            tw, th = st["size"]
+            tx, ty = int(hole[0]), int(hole[1]) - th - 4
+            if ty < self.vy + 2:
+                tx, ty = int(hole[0]) + 6, int(hole[1]) + 6
+            self._ov_place("tag", tx, ty, tw, th)
+        else:
+            self._ov_place("tag", 0, 0, 1, 1, show=False)
+
+        # 4) 工具条（只在选区已定时出现）
+        if self.sel:
+            box, rects = self._toolbar_layout()
+            st = ov["tb"]
+            key = (tuple((k, l) for k, l, _ in rects), self.tb_hover)
+            need = st["key"] != key or not st["visible"]
+            self._ov_place("tb", box[0] + self.vx, box[1] + self.vy,
+                           box[2], box[3])
+            if need:
+                self._ov_paint("tb", self._toolbar_img(box, rects, self.tb_hover))
+                user32.SetWindowRgn(st["hwnd"],
+                                    self._ov_round_rgn(box[2], box[3], 10), True)
+                st["key"] = key
+        else:
+            self._ov_place("tb", 0, 0, 1, 1, show=False)
+
+        # 5) 提示条
+        text, accent = self._hint_state()
+        if text:
+            st = ov["hint"]
+            key = (text, accent)
+            need = st["key"] != key or not st["visible"]
+            if need:
+                self._ov_paint("hint", self._hint_img(text, accent))
+                bw, bh = st["size"]
+                user32.SetWindowRgn(st["hwnd"],
+                                    self._ov_round_rgn(bw, bh, 9), True)
+                st["key"] = key
+            bw, bh = st["size"]
+            bx = max(8, (self.vw - bw) // 2)
+            by = max(8, self.vh - bh - 72)
+            self._ov_place("hint", bx + self.vx, by + self.vy, bw, bh)
+        else:
+            self._ov_place("hint", 0, 0, 1, 1, show=False)
+
+    # ------------------------------------------------------------ 选区手柄
+    def _handle_hit(self, pt):
+        """选区已定时：命中手柄返回 ('resize', 方位)，命中框内返回 ('move', None)。"""
+        if not self.sel:
+            return None
+        x1, y1, x2, y2 = self.sel
+        lx, ly = pt[0] + self.vx, pt[1] + self.vy
+        half = self.OV_HANDLE // 2 + 3
+        w, h = x2 - x1, y2 - y1
+        pts = [("nw", x1, y1), ("n", x1 + w // 2, y1), ("ne", x2, y1),
+               ("w", x1, y1 + h // 2), ("e", x2, y1 + h // 2),
+               ("sw", x1, y2), ("s", x1 + w // 2, y2), ("se", x2, y2)]
+        for name, hx, hy in pts:
+            if abs(lx - hx) <= half and abs(ly - hy) <= half:
+                return ("resize", name)
+        if x1 < lx < x2 and y1 < ly < y2:
+            return ("move", None)
+        return None
+
+    def _drag_sel(self, pt):
+        """拖动/拉伸选区。"""
+        if not self.drag_kind or not self.drag_sel0:
+            return
+        lx, ly = pt[0] + self.vx, pt[1] + self.vy
+        sx, sy = self.drag_start[0] + self.vx, self.drag_start[1] + self.vy
+        dx, dy = lx - sx, ly - sy
+        x1, y1, x2, y2 = self.drag_sel0
+        kind, name = self.drag_kind
+        if kind == "move":
+            w, h = x2 - x1, y2 - y1
+            nx1 = min(max(self.vx, x1 + dx), self.vx + self.vw - w)
+            ny1 = min(max(self.vy, y1 + dy), self.vy + self.vh - h)
+            self.sel = (nx1, ny1, nx1 + w, ny1 + h)
+            return
+        nx1, ny1, nx2, ny2 = x1, y1, x2, y2
+        if "w" in name:
+            nx1 = min(lx, x2 - 16)
+        if "e" in name:
+            nx2 = max(lx, x1 + 16)
+        if "n" in name:
+            ny1 = min(ly, y2 - 16)
+        if "s" in name:
+            ny2 = max(ly, y1 + 16)
+        nx1 = max(self.vx, nx1)
+        ny1 = max(self.vy, ny1)
+        nx2 = min(self.vx + self.vw, nx2)
+        ny2 = min(self.vy + self.vh, ny2)
+        self.sel = (nx1, ny1, nx2, ny2)
+
+    def render(self):
+        """选区界面的每帧刷新：只改窗口区域和装饰窗位置，不重画像素。"""
+        if not self.full:
+            return
+        self._ov_layout()
 
     def _save_image(self, img, note="", clipboard=True, save_file=True,
                     level=None, long=False):
@@ -4346,6 +4758,10 @@ class SnipApp(object):
         self.sel = None
         self.sel_kind = ""
         self.tb_hover = None
+        self.drag_kind = None
+        self.drag_sel0 = None
+        self.drag_start = None
+        self._ov_destroy()
 
     def cancel_capture(self):
         self.action = "cancel"
@@ -4383,6 +4799,10 @@ class SnipApp(object):
         self.sel = None
         self.sel_kind = ""
         self.tb_hover = None
+        self.drag_kind = None
+        self.drag_sel0 = None
+        self.drag_start = None
+        self._ov_destroy()
 
     def _sel_image(self):
         if not self.sel or not self.full:
@@ -4877,6 +5297,19 @@ class SnipApp(object):
                         if hit:
                             self._on_toolbar(hit)
                             return 0
+                        hd = self._handle_hit(pt)
+                        if hd:
+                            # 命中手柄或框内：这是「调整已有选区」，不是重画
+                            self.drag_kind = hd
+                            self.drag_start = pt
+                            self.drag_sel0 = tuple(self.sel)
+                            self.press_pt = pt
+                            self.start_pt = pt
+                            self.cur_pt = pt
+                            self.dragging = True
+                            self.drag_mode = True
+                            self.need_render = True
+                            return 0
                         # 点在按钮外：当作重新画框；先把悬停窗口刷成当前点
                         # 下的窗口，否则松手时会选中「上一次」那个窗口
                         self.sel = None
@@ -4895,6 +5328,11 @@ class SnipApp(object):
                     return 0
                 if msg == WM_MOUSEMOVE:
                     pt = self._xy(lparam)
+                    if self.dragging and self.drag_kind:
+                        self.cur_pt = pt
+                        self._drag_sel(pt)
+                        self.need_render = True
+                        return 0
                     if self.dragging:
                         self.cur_pt = pt
                         # 超过阈值才算拖拽，否则松手时就按「单击截窗口」处理
@@ -4914,6 +5352,12 @@ class SnipApp(object):
                         self._update_hover(pt)
                     return 0
                 if msg == WM_LBUTTONUP:
+                    if self.dragging and self.drag_kind:
+                        # 调整选区结束：框保留，等用户点按钮或按回车
+                        self.dragging = False
+                        self.drag_kind = None
+                        self.need_render = True
+                        return 0
                     if self.dragging:
                         self.cur_pt = self._xy(lparam)
                         was_drag = self.drag_mode
