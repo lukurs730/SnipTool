@@ -1022,6 +1022,8 @@ def export_diagnostics(app):
 
 # ---------------------------------------------------------------- 常量
 WM_DESTROY = 0x0002
+WM_NCHITTEST = 0x0084
+HTTRANSPARENT = -1
 WM_CLOSE = 0x0010
 WM_PAINT = 0x000F
 WM_KEYDOWN = 0x0100
@@ -1886,6 +1888,11 @@ _LAYER_STATE = {}
 
 
 def _layer_wndproc(hwnd, msg, wparam, lparam):
+    if msg == WM_NCHITTEST:
+        # 鼠标穿透的唯一正确做法：返回 HTTRANSPARENT，Windows 会把鼠标消息
+        # 交给下面的窗口。注意 WS_EX_TRANSPARENT 只管绘制顺序，不管命中测试，
+        # 单靠它挡不住鼠标——这是踩过的坑。
+        return HTTRANSPARENT
     if msg == WM_PAINT:
         ps = PAINTSTRUCT()
         hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
@@ -1909,6 +1916,22 @@ def _layer_wndproc(hwnd, msg, wparam, lparam):
 _LAYER_WNDPROC = ctypes.WINFUNCTYPE(
     LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
     wintypes.LPARAM)(_layer_wndproc)
+
+def _emergency_clear_layers():
+    """进程级兜底：不管因为什么要退出，先把图层窗口全部销毁。
+
+    整屏不透明层一旦留在桌面上，鼠标点击会被它吃掉——用户就只能开任务
+    管理器了。所以任何退出路径（异常、正常退出）都必须先走这里。
+    """
+    for h in list(_OWN_HWNDS):
+        try:
+            if user32.IsWindow(h):
+                user32.DestroyWindow(h)
+        except Exception:
+            pass
+    _OWN_HWNDS.clear()
+    _LAYER_STATE.clear()
+
 
 # 选区界面自己的分层窗口（明亮层/压暗层/装饰窗/输入窗）。命中测试必须跳过
 # 它们，否则悬停高亮会一直选中我们自己的层，而不是用户想截的那个窗口。
@@ -4436,8 +4459,13 @@ class SnipApp(object):
         ov = {}
 
         def mk(name, show=True):
+            # 鼠标穿透靠 _layer_wndproc 里的 WM_NCHITTEST -> HTTRANSPARENT，
+            # 不是靠 WS_EX_TRANSPARENT（那个只管绘制顺序，不管命中测试）。
+            # 加上 NOACTIVATE 是为了不抢焦点。输入窗（self.hwnd）不带这些——
+            # 鼠标键盘必须由它接收。
             hwnd = user32.CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW, self.LAYER_CLS, "",
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE, self.LAYER_CLS, "",
                 WS_POPUP | (WS_VISIBLE if show else 0),
                 self.vx, self.vy, self.vw, self.vh, None, None,
                 kernel32.GetModuleHandleW(None), None)
@@ -4486,16 +4514,43 @@ class SnipApp(object):
         return hwnd
 
     def _ov_destroy(self):
-        ov = getattr(self, "_ov", None)
+        """销毁全部图层窗口。
+
+        必须「无论发生什么都执行完」：任何一个窗口失败都不能影响其他窗口，
+        否则整屏不透明层会留在桌面上把电脑锁死。所以逐个 try/except，
+        并且用 _OWN_HWNDS 兜底——即使 self._ov 丢了也要按登记过的句柄清。
+        """
+        ov = getattr(self, "_ov", None) or {}
+        self._ov = {}
+        input_hwnd = getattr(self, "hwnd", None)
+        hwnds = []
+        for st in ov.values():
+            h = st.get("hwnd")
+            if h and h not in hwnds:
+                hwnds.append(h)
+        for h in list(_OWN_HWNDS):
+            # 输入窗由 cancel_capture / 主循环管，这里绝不能顺手销毁
+            if h not in hwnds and h != input_hwnd:
+                hwnds.append(h)
         _OWN_HWNDS.clear()
         _LAYER_STATE.clear()
-        if not ov:
-            return
+
         for st in ov.values():
-            self._ov_free_dc(st)
-            if st.get("hwnd"):
-                user32.DestroyWindow(st["hwnd"])
-        self._ov = {}
+            try:
+                self._ov_free_dc(st)
+            except Exception:
+                log("ov free dc error:\n" + traceback.format_exc())
+        for h in hwnds:
+            try:
+                if user32.IsWindow(h):
+                    # 先隐藏再销毁：万一 DestroyWindow 在某个窗口上卡住，
+                    # 至少它已经不再挡住鼠标
+                    user32.ShowWindow(h, SW_HIDE)
+                    user32.DestroyWindow(h)
+            except Exception:
+                log("ov destroy error hwnd=%s:\n%s"
+                    % (h, traceback.format_exc()))
+        return len(hwnds)
 
     def _hint_state(self):
         """当前该显示哪条提示（文案, 是否强调）。"""
@@ -4687,7 +4742,12 @@ class SnipApp(object):
         """选区界面的每帧刷新：只改窗口区域和装饰窗位置，不重画像素。"""
         if not self.full:
             return
-        self._ov_layout()
+        try:
+            self._ov_layout()
+        except Exception:
+            # 渲染出错绝不能把主循环带崩——主循环一死，图层就没人收了
+            log("render error:\n" + traceback.format_exc())
+            self.need_render = False
 
     def _save_image(self, img, note="", clipboard=True, save_file=True,
                     level=None, long=False):
@@ -4739,6 +4799,18 @@ class SnipApp(object):
         self._save_image(self.full.crop(r))
 
     def _cleanup_capture(self):
+        try:
+            self._cleanup_capture_inner()
+        except Exception:
+            log("_cleanup_capture error:\n" + traceback.format_exc())
+        finally:
+            try:
+                self._ov_destroy()
+            except Exception:
+                log("ov destroy in finally error:\n"
+                    + traceback.format_exc())
+
+    def _cleanup_capture_inner(self):
         self.hwnd = None
         self.full = None
         self.dark = None
@@ -4761,7 +4833,6 @@ class SnipApp(object):
         self.drag_kind = None
         self.drag_sel0 = None
         self.drag_start = None
-        self._ov_destroy()
 
     def cancel_capture(self):
         self.action = "cancel"
@@ -4769,6 +4840,23 @@ class SnipApp(object):
             user32.DestroyWindow(self.hwnd)
 
     def _on_window_closed(self):
+        """截图窗口关掉后的收尾。
+
+        图层销毁放在 finally 里：保存图片 / 写剪贴板 / 弹 toast 任何一步抛
+        异常，都不能把整屏图层留在桌面上。
+        """
+        try:
+            self._on_window_closed_inner()
+        except Exception:
+            log("_on_window_closed error:\n" + traceback.format_exc())
+        finally:
+            try:
+                self._ov_destroy()
+            except Exception:
+                log("ov destroy in finally error:\n"
+                    + traceback.format_exc())
+
+    def _on_window_closed_inner(self):
         act = self.action
         self.action = None
         self.hwnd = None
@@ -4802,7 +4890,6 @@ class SnipApp(object):
         self.drag_kind = None
         self.drag_sel0 = None
         self.drag_start = None
-        self._ov_destroy()
 
     def _sel_image(self):
         if not self.sel or not self.full:
@@ -5451,6 +5538,19 @@ class SnipApp(object):
     def loop(self):
         msg = MSG()
         while True:
+            try:
+                self._loop_once(msg)
+            except Exception:
+                log("loop error:\n" + traceback.format_exc())
+                # 出了任何岔子都先把图层收掉，宁可这次截图作废
+                try:
+                    self._ov_destroy()
+                except Exception:
+                    pass
+                time.sleep(0.02)
+
+    def _loop_once(self, msg):
+        while True:
             got = False
             while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
                 got = True
@@ -5466,6 +5566,17 @@ class SnipApp(object):
             # 截图窗口被销毁后收尾
             if self.hwnd and not user32.IsWindow(self.hwnd):
                 self._on_window_closed()
+
+            # 看门狗：输入窗已经没了，但图层还在 → 立刻清掉。
+            # 这是最后一道保险：不管前面哪条路径漏了，图层都不会在桌面上
+            # 停留超过一个主循环周期。
+            if self._ov and not (self.hwnd and user32.IsWindow(self.hwnd)):
+                log("watchdog: layers leaked with no input window, clearing")
+                try:
+                    self._ov_destroy()
+                except Exception:
+                    log("watchdog destroy error:\n"
+                        + traceback.format_exc())
 
             # 长截图跑在 WndProc 之外，避免阻塞消息分发
             if self.long_job and not self.hwnd:
@@ -5491,6 +5602,11 @@ class SnipApp(object):
     def quit(self):
         log("quit")
         _mark_run_clean()          # 必须在 _exit 之前，否则每次都算异常退出
+        try:
+            self._ov_destroy()
+        except Exception:
+            pass
+        _emergency_clear_layers()
         self._hide_toast()
         self._remove_tray()
         self._release_dib()
