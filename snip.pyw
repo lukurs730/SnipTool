@@ -65,7 +65,7 @@ def _data_path(name):
     return os.path.join(DATA_DIR, name)
 
 
-APP_VERSION = "1.11.0.0"
+APP_VERSION = "1.11.1.0"
 LOG_MAX_BYTES = 2 * 1024 * 1024        # 单文件上限，超了轮转
 LOG_KEEP = 3                            # snip.log / .1 / .2
 LOG_CHECK_EVERY = 64                    # 每写这么多次才 stat 一次
@@ -2487,6 +2487,7 @@ class LongShot(object):
         self.st = 0
         self.sb = 0
         self.x0, self.x1 = 0, w
+        self.mx0, self.mx1 = 0, w     # 测量用的列范围（默认整宽；见 _exclude_chrome）
         self._mask_any = [False] * w     # 任何一步里变过的列
         self._mask_all = [True] * w      # 每一步都变过的列
         self._shifts = []
@@ -2561,7 +2562,70 @@ class LongShot(object):
         return prev
 
     def _sig(self, img, x0, x1):
+        """逐行签名，但只在「测量列范围」里取。
+
+        贴边的滚动条滑块会跟着内容一起滚，整宽签名会被它污染：实测 884 宽的
+        记事本里，只有 868..882 这 15 列在按真值对齐后仍然不同，却足以把吻合率
+        从 1.0 拉到 0.873（< 0.9 门槛），于是所有候选都被判为不可信。
+        """
+        x0 = max(int(x0), self.mx0)
+        x1 = min(int(x1), self.mx1)
+        if x1 - x0 < 16:            # 区间被夹得太窄：退回整个测量范围
+            x0, x1 = self.mx0, self.mx1
         return _row_sigs(img, x0, x1)
+
+    def _exclude_chrome(self, base_img, cur, s, d):
+        """把「贴着左右边缘、按位移 s 对齐后仍在变的窄条带」剔出测量范围。
+
+        这类条带是滚动条滑块之类的 chrome：它每一步都变，但和内容位移无关。
+
+        **只在所有差异列都落在这种条带里时才剔**：只要内部还有差异，说明
+        是内容真的没对上（动画残影、滚动没生效……），那就不能用「少看几列」
+        来掩盖问题。返回是否真的收窄了范围。
+        """
+        if not base_img or not cur or s < 2:
+            return False
+        h = min(self.h - s, 480)
+        if h < 24:
+            return False
+        if d > 0:
+            a = cur.crop((0, 0, self.w, h))
+            b = base_img.crop((0, s, self.w, s + h))
+        else:
+            a = cur.crop((0, s, self.w, s + h))
+            b = base_img.crop((0, 0, self.w, h))
+        diff = ImageChops.difference(a, b).convert("L")
+        # 先阈值化，再把每一列压成 1 个像素（BOX 平均 = 该列差异行的占比），
+        # 这样「哪些列有差异」是 C 速度算出来的，不必逐像素在 Python 里扫。
+        bin_ = diff.point([0] * 9 + [255] * 247)
+        col = bin_.resize((self.w, 1), _BOX)
+        bad = [x for x in range(self.w) if col.getpixel((x, 0)) > 0]
+        if not bad:
+            return False
+        runs = []
+        for x in bad:
+            if runs and x == runs[-1][1] + 1:
+                runs[-1][1] = x
+            else:
+                runs.append([x, x])
+        nx0, nx1 = self.mx0, self.mx1
+        for (x0, x1) in runs:
+            if x1 - x0 + 1 > 40:
+                return False            # 太宽：不是滚动条，别乱剔
+            if x0 <= 6:
+                nx0 = max(nx0, x1 + 3)
+            elif x1 >= self.w - 7:
+                nx1 = min(nx1, x0 - 2)
+            else:
+                return False            # 内部差异：内容真的没对上
+        if (nx0, nx1) == (self.mx0, self.mx1):
+            return False
+        if nx1 - nx0 < 64:
+            return False                # 剔完就没剩多少可量的了
+        log("long chrome strip excluded: measure x %d..%d -> %d..%d"
+            % (self.mx0, self.mx1, nx0, nx1))
+        self.mx0, self.mx1 = nx0, nx1
+        return True
 
     def _pos(self):
         try:
@@ -2860,9 +2924,39 @@ class LongShot(object):
                 self.reason = "noframe"
                 break
 
-            mask = self._active_mask(base_img, cur)
-            ranges = self._active_ranges(mask)
             pos = self._pos()
+            # 贴边滚动条滑块会跟着内容一起滚，它有两个坏处：
+            #   1. 污染整宽行签名——实测 884 宽里只有 868..882 这 15 列在对齐后
+            #      仍不同，却把吻合率从 1.0 拉到 0.873（< 0.9 门槛），所有候选
+            #      都被判不可信；
+            #   2. 让「内容其实没动、只有滑块动了」被误判成「内容变了」。
+            # 所以先按估计位移把它剔出测量范围，再判活动列。
+            s_est = 0
+            if pos is not None and base_pos is not None and self.unit_px > 0:
+                s_est = int(round(abs(pos - base_pos) * self.unit_px))
+            elif self.px_per_notch > 0:
+                s_est = int(round(notches * self.px_per_notch))
+            if 2 <= s_est <= self.h - 24:
+                self._exclude_chrome(base_img, cur, s_est, d)
+            if self.mx0 == 0 and self.mx1 == self.w:
+                # 还没标定、也没有滚动条真值时 s_est 是 0：先拿整宽签名投票
+                # 得到候选位移再判。否则第一步就被滑块污染，永远标定不出来
+                # （真机实测：没有滚动条真值的通道会一直 unverified）。
+                b0 = self._sig(base_img, 0, self.w)
+                c0 = self._sig(cur, 0, self.w)
+                up0, down0 = (c0, b0) if d > 0 else (b0, c0)
+                for s_try, _v in self._vote(up0, down0, 2,
+                                            max(3, len(up0) - 24))[:3]:
+                    if self._exclude_chrome(base_img, cur, s_try, d):
+                        break
+
+            mask = self._active_mask(base_img, cur)
+            if mask is not None and (self.mx0 > 0 or self.mx1 < self.w):
+                # 测量范围之外的列（滚动条等 chrome）不参与「有没有变化」的判断
+                for x in range(self.w):
+                    if x < self.mx0 or x >= self.mx1:
+                        mask[x] = False
+            ranges = self._active_ranges(mask)
             if not ranges:
                 # 两帧一模一样：要么没滚动，要么正好滚了一个内容周期
                 if pos is not None and pos_before is not None \
@@ -3286,7 +3380,52 @@ class _LongAdapter(object):
         self.hook.uninstall()
 
     # -------------------------------------------------- 抓帧
+    def _covered(self):
+        """截图区中心现在是不是被别的窗口盖住了。
+
+        BitBlt 抓的是**屏幕像素**：长截图跑几十秒，中间只要有别的窗口盖到
+        截图区上，抓回来的就是别人的内容——后面无论怎么量位移都对不上，
+        只会得到一个「无法确认对齐」的假失败（真机实测：抓到了另一个应用的
+        页面，右侧还露着几行正文）。
+        """
+        try:
+            top = user32.WindowFromPoint(POINT(self.cx, self.cy))
+        except Exception:
+            return False
+        if not top:
+            return True
+        if top == self.target:
+            return False
+        try:
+            return (user32.GetAncestor(top, 2)
+                    != (user32.GetAncestor(self.target, 2) or self.target))
+        except Exception:
+            return False
+
+    def _uncover(self, tries=5):
+        """把目标窗口拉回前台；仍然被盖住就返回 False。"""
+        holder = None
+        try:
+            holder = user32.GetAncestor(self.target, 2) or self.target
+        except Exception:
+            holder = self.target
+        for i in range(max(1, tries)):
+            try:
+                if user32.IsIconic(holder):
+                    user32.ShowWindow(holder, SW_RESTORE)
+                force_foreground(holder)
+            except Exception:
+                pass
+            self.sleep(0.15 + 0.1 * i)
+            if not self._covered():
+                return True
+        return False
+
     def grab(self):
+        if self._covered():
+            if not self._uncover():
+                log("long grab aborted: capture area is covered by another window")
+                return None
         x, y, w, h = self.rect
         gx, gy, gw, gh = self.ox, self.oy, w, h
         vx, vy = self.app.vx, self.app.vy

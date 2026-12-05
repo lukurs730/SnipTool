@@ -128,12 +128,18 @@ class Adv(object):
         return None
 
 
-def slice_match(out, page):
-    """输出是不是 page 的连续切片。返回 (最佳起始偏移, 吻合比例)。"""
+def slice_match(out, page, x1=None):
+    """输出是不是 page 的连续切片。返回 (最佳起始偏移, 吻合比例)。
+
+    x1 给定时只比较 x1 之前的列：滚动条滑块那一列本来就不属于页面内容
+    （它每一步都在动，输出里自然是一段段错位的滑块）。
+    """
     # 输出可能比页面窄几个像素（静态面板被裁掉时边界会内收），允许 ±8
     if abs(out.width - page.width) > 8:
         return -1, 0.0
     wcmp = min(out.width, page.width)
+    if x1 is not None:
+        wcmp = min(wcmp, int(x1))
     so = m._row_sigs(out, 0, wcmp)
     sp = m._row_sigs(page, 0, wcmp)
     pos = {}
@@ -198,6 +204,67 @@ def clock_header():
     d = ImageDraw.Draw(hdr)
     d.rectangle([14, 20, 400, 46], fill=(70, 70, 76))
     return hdr
+
+
+class _ScrollbarAdapter(Adv):
+    """内容每行唯一 + 右侧一条**跟着滚动位置移动**的滑块。
+
+    真实控件就是这样：滚动条在截图区里面，滑块每一步都在动。整宽行签名会被
+    它污染——真机实测 884 宽里只有 15 列在对齐后仍不同，却把吻合率从 1.0 拉到
+    0.873（< 0.9 门槛），于是所有候选都被判不可信，29 段后就 unverified。
+    """
+
+    def __init__(self, page, vw=W, vh=VH, ppn=63, sb_w=15):
+        Adv.__init__(self, page, ppn=ppn, start=0, vw=vw, vh=vh)
+        self.sb_w = sb_w
+
+    def grab(self):
+        img = Adv.grab(self)
+        d = ImageDraw.Draw(img)
+        thumb = max(24, int(self.vh * self.vh / float(self.page.height)))
+        span = max(1, self.max_off)
+        y = int((self.vh - thumb) * self.off / float(span))
+        d.rectangle([self.vw - self.sb_w, y, self.vw - 1, y + thumb - 1],
+                    fill=(120, 124, 132))
+        return img
+
+
+def unique_page(rows=200, width=W):
+    """每行颜色唯一编码行号：没有混叠候选，也没有纯空白/纯条纹的列区间。
+
+    故意不用 m._test_page：它有大片纯背景条纹（周期 28）和空白列，
+    会在未标定阶段产生一堆能通过校验的混叠候选，把「滚动条污染」这个
+    故障和别的失败模式混在一起，测出来的东西就不干净了。
+    """
+    h = rows * ROW
+    img = Image.new("RGB", (width, h))
+    px = img.load()
+    for y in range(h):
+        c = (y & 0xFF, (y >> 8) & 0xFF, 200)
+        for x in range(width):
+            px[x, y] = c
+    return img
+
+
+def run_chrome_case():
+    """滚动条滑块场景：必须能拼完整页，且不能因为滑块而 unverified。"""
+    page = unique_page()
+    ad = _ScrollbarAdapter(page)
+    shot = m.LongShot(ad, W, VH, exact=True, direction=1)
+    shot.keep_limit = 0.5
+    shot.step_gap = 0
+    out = shot.run()
+    if out is None or not shot.parts:
+        return REFUSED, "只给一屏 reason=%s" % shot.reason
+    off, ratio = slice_match(out, page, x1=W - 20)
+    detail = ("size=%s 切片起点=%s 吻合=%.3f parts=%d reason=%s 测量列=%d..%d"
+              % (out.size, off, ratio, len(shot.parts), shot.reason,
+                 shot.mx0, shot.mx1))
+    if ratio < 0.9:
+        return WRONG, detail
+    if shot.reason in ("unverified", "periodic", "limit", "timeout"):
+        return PARTIAL, detail
+    return (OK if ratio >= 0.97 else TOL), detail
 
 
 def main():
@@ -273,9 +340,30 @@ def main():
         if verdict == WRONG:
             bad += 1
         print("%-26s %-8s %s" % (name, verdict, detail))
+
+    # 滚动条滑块：真实控件的滚动条就在截图区里，而且每一步都跟着滚
+    verdict, detail = run_chrome_case()
+    if verdict == WRONG:
+        bad += 1
+    print("%-26s %-8s %s" % ("滚动条滑块跟着滚", verdict, detail))
+
+    # 破坏实验：把「剔掉贴边 chrome 条带」关掉，这个用例必须不再 OK，
+    # 否则说明这条测试根本没在测这个修复。
+    real_exclude = m.LongShot._exclude_chrome
+    m.LongShot._exclude_chrome = lambda self, *a, **k: False
+    try:
+        v2, d2 = run_chrome_case()
+    finally:
+        m.LongShot._exclude_chrome = real_exclude
+    print("%-26s %-8s %s" % ("破坏实验 关掉chrome剔除", v2, d2))
+    caught = v2 != OK
+    if not caught:
+        bad += 1
+        print("   !! 破坏实验没被抓到：关掉剔除后竟然还是 OK")
+
     print("-" * 104)
     print("WRONG = %d / %d （REFUSED/PARTIAL 属于可接受：宁可失败也不造假）"
-          % (bad, len(cases)))
+          % (bad, len(cases) + 2))
     return 1 if bad else 0
 
 

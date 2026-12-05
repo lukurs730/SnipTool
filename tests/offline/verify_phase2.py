@@ -666,7 +666,84 @@ if out2 is not None:
           "首行=%d 末行=%d" % (rows2[0], rows2[-1]))
 
 print()
-print("== 7. 源码契约：关键接线不能被后续改动删掉 ==")
+print("== 7. 抓帧遮挡检查：别的窗口盖住截图区时不能抓错内容 ==")
+# 真机实测：长截图跑几十秒，中间有别的窗口盖到截图区上，BitBlt 抓回来的就是
+# 别人的内容（抓到了另一个应用的页面，右侧还露着几行正文），后面怎么量都对不上，
+# 只会得到一个「无法确认对齐」的假失败。
+WS_POPUP, WS_VISIBLE, WS_CHILD = 0x80000000, 0x10000000, 0x40000000
+hinst = m.kernel32.GetModuleHandleW(None)
+tgt = u.CreateWindowExW(0, "STATIC", "sniptool-target",
+                        WS_POPUP | WS_VISIBLE, 100, 100, 300, 300,
+                        None, None, hinst, None)
+kid = u.CreateWindowExW(0, "STATIC", "sniptool-kid", WS_CHILD | WS_VISIBLE,
+                        10, 10, 60, 60, tgt, None, hinst, None)
+other = u.CreateWindowExW(0, "STATIC", "sniptool-other",
+                          WS_POPUP | WS_VISIBLE, 600, 100, 200, 200,
+                          None, None, hinst, None)
+check("测试用窗口已建立（目标 / 子窗口 / 别人的窗口）",
+      bool(tgt) and bool(kid) and bool(other))
+
+# 屏幕 z 序不可控（这台机器上该坐标可能本来就被别的置顶窗口占着），
+# 所以桩掉 WindowFromPoint，直接测判定逻辑——真机行为由 .tools 里的
+# 真机脚本覆盖。
+_real_wfp = m.user32.WindowFromPoint
+
+
+class _FakeTop(object):
+    def __init__(self, hwnd):
+        self.hwnd = hwnd
+
+    def __call__(self, pt):
+        return self.hwnd
+
+
+adx = m._LongAdapter.__new__(m._LongAdapter)
+adx.cx, adx.cy = 250, 250
+adx.target = tgt
+try:
+    m.user32.WindowFromPoint = _FakeTop(tgt)
+    check("最上层就是目标窗口 → 不算遮挡", not adx._covered())
+    m.user32.WindowFromPoint = _FakeTop(kid)
+    check("最上层是目标自己的子窗口 → 不算遮挡", not adx._covered())
+    m.user32.WindowFromPoint = _FakeTop(other)
+    check("最上层是别的窗口 → 算遮挡", adx._covered())
+    m.user32.WindowFromPoint = _FakeTop(0)
+    check("该点没有窗口 → 算遮挡（保守）", adx._covered())
+finally:
+    m.user32.WindowFromPoint = _real_wfp
+
+# grab() 必须真的用上这个检查：被盖住且拉不回前台时，宁可不抓也不能抓错内容
+adx.rect = (0, 0, 120, 120)
+adx.ox, adx.oy = 0, 0
+adx._first = True
+adx.black = False
+
+
+class _StubApp(object):
+    vx = vy = 0
+    vw, vh = 1920, 1080
+
+
+adx.app = _StubApp()
+_real_grab = m.grab_rect_gdi
+_sentinel = Image.new("RGB", (120, 120), (10, 20, 30))
+try:
+    m.grab_rect_gdi = lambda *a, **k: _sentinel
+    m.user32.WindowFromPoint = _FakeTop(other)
+    adx._uncover = lambda tries=5: False
+    check("被盖住且拉不回前台 → grab() 不抓（返回 None）",
+          adx.grab() is None)
+    m.user32.WindowFromPoint = _FakeTop(tgt)
+    check("没被盖住 → grab() 正常抓帧", adx.grab() is _sentinel)
+finally:
+    m.grab_rect_gdi = _real_grab
+    m.user32.WindowFromPoint = _real_wfp
+for h in (kid, tgt, other):
+    if h:
+        u.DestroyWindow(h)
+
+print()
+print("== 8. 源码契约：关键接线不能被后续改动删掉 ==")
 src = open(SNIP, encoding="utf-8").read()
 check("mag 图层在创建列表里",
       '"chrome", "tag", "mag", "tb", "hint"' in src)
@@ -694,6 +771,12 @@ check("SCROLLINFO 结构体有定义（真值路径依赖它）",
       "class SCROLLINFO(ctypes.Structure)" in src)
 check("GetScrollInfo 声明了 argtypes",
       "user32.GetScrollInfo.argtypes" in src)
+check("测量前会剔掉贴边 chrome 条带（滚动条滑块）",
+      "def _exclude_chrome" in src and "self._exclude_chrome(" in src)
+check("测量范围之外的列不参与「有没有变化」的判断",
+      "mask[x] = False" in src)
+check("抓帧前检查截图区是否被别的窗口盖住",
+      "def _covered" in src and "self._covered()" in src)
 
 print()
 print("-" * 64)
