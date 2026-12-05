@@ -42,5 +42,8 @@ jobs:
       - name: 托盘图标自愈
         run: python tests/offline/verify_tray.py
 
+      - name: Phase 2 交互项（放大镜 / 微调 / 进度条 / Toast）
+        run: python tests/offline/verify_phase2.py
+
       - name: 脱敏与诊断包
         run: python tests/offline/verify_diag.py

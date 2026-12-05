@@ -65,7 +65,7 @@ def _data_path(name):
     return os.path.join(DATA_DIR, name)
 
 
-APP_VERSION = "1.10.0.0"
+APP_VERSION = "1.11.0.0"
 LOG_MAX_BYTES = 2 * 1024 * 1024        # 单文件上限，超了轮转
 LOG_KEEP = 3                            # snip.log / .1 / .2
 LOG_CHECK_EVERY = 64                    # 每写这么多次才 stat 一次
@@ -148,7 +148,10 @@ STRINGS = {
         "hint_long_box": "回车 / 空格 开始长截图 · 拖动可改框 · Esc 取消",
         "hint_long_box_i": "回车 / 空格 开始 · 框内不再自动找固定栏 · 拖动可改框 · Esc 取消",
         "hint_long_box_edge": "框压到窗口边缘了：工具栏/状态栏会被逐段拼进长图 · 拖动往里收一点再回车",
-        "hint_sel": "点按钮完成 · 拖动可重选 · 回车=复制 · 空格=长截图↓ · Esc 取消",
+        "hint_sel": "点按钮完成 · 方向键微调（Shift=10px，Ctrl=整体移动）· 回车=复制 · 空格=长截图↓ · Esc 取消",
+        "mag_on": "放大镜已开启 · M 键可关",
+        "mag_off": "放大镜已关闭 · M 键可开",
+        "long_cancel_btn": "取消",
         "tb_copy": "复制",
         "tb_save": "保存",
         "tb_long_down": "长截图 ↓",
@@ -237,7 +240,10 @@ STRINGS = {
         "hint_long_box": "Enter / Space to start long capture · drag to adjust the box · Esc to cancel",
         "hint_long_box_i": "Enter / Space to start · no chrome auto-detect inside the box · drag to adjust · Esc",
         "hint_long_box_edge": "The box touches the window edge, so toolbars/status bars may repeat in the image · drag to inset it",
-        "hint_sel": "Click a button · drag to reselect · Enter = copy · Space = long ↓ · Esc",
+        "hint_sel": "Click a button · arrows nudge (Shift = 10px, Ctrl = move) · Enter = copy · Space = long ↓ · Esc",
+        "mag_on": "Magnifier on · press M to hide",
+        "mag_off": "Magnifier off · press M to show",
+        "long_cancel_btn": "Cancel",
         "tb_copy": "Copy",
         "tb_save": "Save",
         "tb_long_down": "Long ↓",
@@ -297,6 +303,7 @@ def load_config():
         "hotkey_mods": DEFAULT_HOTKEY_MODS,
         "hotkey_vk": DEFAULT_HOTKEY_VK,
         "long_enabled": True,
+        "magnifier": True,
         "diag_verbose": False,
         "diag_verbose_ts": 0,
         "diag_ack": 0,
@@ -322,6 +329,12 @@ def load_config():
         if isinstance(v, str):          # 手工改过配置写成 "false" 也认
             v = v.strip().lower() not in ("", "0", "false", "no", "off")
         cfg["long_enabled"] = bool(v)
+
+        # 放大镜：默认开。老配置没有这个键，一律走默认值。
+        v = raw.get("magnifier", True)
+        if isinstance(v, str):
+            v = v.strip().lower() not in ("", "0", "false", "no", "off")
+        cfg["magnifier"] = bool(v)
 
         # 诊断相关：老配置没有这些键，一律走默认值
         v = raw.get("diag_verbose", False)
@@ -1080,6 +1093,9 @@ VK_RETURN = 0x0D
 VK_MBUTTON = 0x04
 VK_UP = 0x26        # ↑
 VK_DOWN = 0x28      # ↓
+VK_LEFT = 0x25      # ←
+VK_RIGHT = 0x27     # →
+VK_M = 0x4D         # 选区界面里临时开关放大镜
 VK_NEXT = 0x22      # PageDown
 VK_PRIOR = 0x21     # PageUp
 WHEEL_DELTA = 120
@@ -1210,6 +1226,33 @@ class POINT(ctypes.Structure):
 
 class SIZE(ctypes.Structure):
     _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+
+class SCROLLINFO(ctypes.Structure):
+    """GetScrollInfo / SetScrollInfo 用的结构体。
+
+    注意：这个结构体**必须**存在——曾经漏了它，`pos()` 里 `SCROLLINFO()` 抛
+    NameError 被 except 吞掉，滚动条真值路径（位移真值优先 + 绝对定位 + 进度条）
+    在生产里从未真正生效，引擎一直在走「标定 + 校验」回退。现在补上，并由
+    tests/offline/verify_phase2.py 用真实控件验证。
+    """
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("fMask", wintypes.UINT),
+        ("nMin", ctypes.c_int),
+        ("nMax", ctypes.c_int),
+        ("nPage", wintypes.UINT),
+        ("nPos", ctypes.c_int),
+        ("nTrackPos", ctypes.c_int),
+    ]
+
+
+user32.GetScrollInfo.argtypes = [wintypes.HWND, ctypes.c_int,
+                                 ctypes.POINTER(SCROLLINFO)]
+user32.GetScrollInfo.restype = wintypes.BOOL
+user32.SetScrollInfo.argtypes = [wintypes.HWND, ctypes.c_int,
+                                 ctypes.POINTER(SCROLLINFO), wintypes.BOOL]
+user32.SetScrollInfo.restype = ctypes.c_int
 
 
 class MSG(ctypes.Structure):
@@ -2463,6 +2506,7 @@ class LongShot(object):
         self._last_text = ""
         self._last_status = 0.0
         self._flip_tried = False
+        self._status_has_prog = None   # adapter.status 收不收进度（None=未探测）
 
     # ------------------------------------------------------------ 提示条
     def _say(self, key, force=False, **kw):
@@ -2473,7 +2517,19 @@ class LongShot(object):
             return
         self._last_text, self._last_status = text, now
         try:
-            self.ad.status(text)
+            prog = None
+            fn = getattr(self.ad, "progress", None)
+            if fn is not None:
+                try:
+                    prog = fn()
+                except Exception:
+                    prog = None
+            if self._status_has_prog is None:
+                self._status_has_prog = fn is not None
+            if self._status_has_prog:
+                self.ad.status(text, prog)
+            else:
+                self.ad.status(text)
         except Exception:
             pass
 
@@ -2778,10 +2834,13 @@ class LongShot(object):
                 break
 
             # ---- 发滚动：能绝对定位就定位，否则逐格滚
+            # 注意：seek() 必须由 adapter 显式声明可用（use_seek）——真机上它会
+            # 「报告成功但画面没动」，默认关闭；真值只用来量位移，不用来驱动滚动。
             step = self._step_px()
             pos_before = self._pos()
             if (pos_before is not None and base_pos is not None
-                    and self.unit_px > 0 and hasattr(self.ad, "seek")):
+                    and self.unit_px > 0
+                    and getattr(self.ad, "use_seek", False)):
                 units = max(1, int(round(step / self.unit_px)))
                 target = pos_before + (units if d > 0 else -units)
                 try:
@@ -2833,9 +2892,15 @@ class LongShot(object):
                 cs = self._sig(cur, rx0, rx1)
                 up, down = (cs, bs) if d > 0 else (bs, cs)
                 rich = len(set(bs))          # 区间内容越丰富，量出来的越可信
-                # 有滚动条真值：先按预测位移校验
-                if pos is not None and base_pos is not None \
-                        and self.unit_px > 0:
+                # 有滚动条真值：先按预测位移校验。
+                #
+                # 位移真值不受「发出去的滚动有几条没生效」影响——那正是像素测量
+                # 在高度重复内容上频带拒绝、提前 unverified 的原因（真机实测：
+                # 记事本 600 行 "LINE %04d"，关掉时 29 段 / 3517px 就停）。
+                # adapter 要显式声明 use_pos_truth 才会走这条分支。
+                if (getattr(self.ad, "use_pos_truth", False)
+                        and pos is not None and base_pos is not None
+                        and self.unit_px > 0):
                     guess = int(round(abs(pos - base_pos) * self.unit_px))
                     if 2 <= guess <= self.h - 24:
                         st, sb = self._split_fixed(fup, fdown, guess)
@@ -3163,7 +3228,15 @@ class _LongAdapter(object):
             return None
 
     def seek(self, units):
-        """绝对定位到 units（等价于把滚动条拖到那一格）。"""
+        """绝对定位到 units（等价于把滚动条拖到那一格）。
+
+        **默认不被引擎使用**（见 use_seek）。真机探针（.tools/probe_seek.py）实测：
+        记事本这类控件上 seek(+5)/seek(+15) 画面确实跟着动，但 seek(+30) 时
+        GetScrollInfo 报的位置**等于目标**、画面却**一像素都没动**——也就是
+        「报告成功但没滚」。引擎一旦按真值算出 630px 位移去校验，就必然失败，
+        然后诚实地停下并丢掉后面的内容。所以步进仍用逐格滚（已验证），
+        真值只用来**量位移**，不用来**驱动滚动**。
+        """
         if self.kind != "vscroll" or not self.target:
             return False
         try:
@@ -3176,6 +3249,37 @@ class _LongAdapter(object):
             return True
         except Exception:
             return False
+
+    # 引擎是否可以用 seek() 步进。默认 False：见 seek() 的实测说明。
+    use_seek = False
+
+    # 引擎是否用「滚动条位置 × unit_px」直接算位移（位移真值）。
+    # 真值不受「发出去的滚动有几条没生效」影响——那正是像素测量在高度重复
+    # 内容上频带拒绝、提前 unverified 的原因。真机实测（记事本 600 行
+    # "LINE %04d"）：关掉时 29 段 / 3517px 就 unverified，打开后能拼完整页。
+    use_pos_truth = True
+
+    def progress(self):
+        """0..1 的滚动进度；拿不到真值返回 None（提示框画成滚动条纹）。
+
+        只有带滚动条的控件能算：nPos 相对「可滚动的最大位置」的比例。
+        滚轮通道（浏览器 / Electron）没有这种真值，绝不靠猜。
+        """
+        if self.kind != "vscroll" or not self.target:
+            return None
+        try:
+            si = SCROLLINFO()
+            si.cbSize = ctypes.sizeof(SCROLLINFO)
+            si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS
+            if not user32.GetScrollInfo(self.target, SB_VERT,
+                                        ctypes.byref(si)):
+                return None
+            span = (si.nMax - si.nMin) - (si.nPage - 1)
+            if span <= 0:
+                return None
+            return max(0.0, min(1.0, float(si.nPos - si.nMin) / span))
+        except Exception:
+            return None
 
     def close(self):
         """长截图结束：务必卸载钩子，否则全局键盘会被一直拦截。"""
@@ -3269,8 +3373,9 @@ class _LongAdapter(object):
             pass
 
     # -------------------------------------------------- 提示条
-    def status(self, text):
-        self.app._update_long_frame(self.frame, self.rect, text, self.side)
+    def status(self, text, progress=None):
+        self.app._update_long_frame(self.frame, self.rect, text, self.side,
+                                    progress)
 
     # -------------------------------------------------- 按键
     def _edge(self, vk, now, gap=0.32):
@@ -3300,6 +3405,10 @@ class _LongAdapter(object):
     def poll(self):
         self._pump()
         now = time.time()
+        # 点提示框上的「取消」按钮 = 按 Esc。放在最前面：点下去立刻生效，
+        # 不必等这一轮滚动/抓帧跑完。
+        if getattr(self.app, "_long_cancel", False):
+            return "esc"
         if self._finish:
             self._finish = False
             if self.gate is None or self.gate():
@@ -3367,6 +3476,7 @@ class SnipApp(object):
         # 长截图还在打磨，允许用户在设置里整个关掉：关了之后工具条只剩
         # 复制/保存，空格和方向键也不再进入长截图，避免踩到边界问题。
         self.long_enabled = self.cfg.get("long_enabled", True)
+        self.magnifier = bool(self.cfg.get("magnifier", True))
         self.diag_verbose = bool(self.cfg.get("diag_verbose"))
         self._diag_busy = False
 
@@ -3387,6 +3497,8 @@ class SnipApp(object):
         self._elem_cache = {}      # 标签/提示条/工具条的位图缓存
         self.start_pt = None
         self.cur_pt = None
+        self.mouse_pt = None       # 最近一次鼠标位置（位图坐标），放大镜/微调用
+        self._mag_key = None       # 放大镜当前画的是哪个点，避免同点重画
         self.dragging = False
         self.need_render = False
         self.last_render = 0.0
@@ -3402,6 +3514,13 @@ class SnipApp(object):
         self.hint_note_until = 0.0
         self.long_job = None
         self.long_frame_hwnd = None
+        self._long_cancel = False     # 点「取消」按钮 = 等价于按 Esc
+        self._long_btn_rect = None    # 取消按钮的屏幕矩形 (x, y, w, h)
+        self._long_btn_hover = False
+        self._long_frame_state = None  # 上一次画提示框的参数，按钮悬停变化时重画用
+        # Toast：正在显示的一条 + 排队中的若干条
+        self._toast_q = []
+        self._toast_cur = None
         # 长截图待确认框：屏幕坐标 (x, y, w, h)；pending 里存滚动目标。
         # 用户拖过框就置 long_edited，表示「框由人来定」，框内不再自动找固定栏。
         self.long_rect = None
@@ -4038,13 +4157,17 @@ class SnipApp(object):
         user32.SetFocus(self.dlg_hwnd)
         return True
 
-    def _paint(self, hwnd, img, x, y, dirty=None):
+    def _paint(self, hwnd, img, x, y, dirty=None, alpha=255):
         """把 img 贴到分层窗口上。
 
         dirty 是「这一帧需要重画的矩形列表」：只转换并写入这些区域，其余
         部分沿用 DIB 里上一帧的内容。整屏 RGBA→BGRA 转换在 1080p 下要
         15ms（3840 宽的双屏 31ms），是拖框卡顿的最大来源；只转脏区之后
         同样一帧只要 1~2ms。dirty=None 表示整屏重画（窗口刚建好时用）。
+
+        alpha 是整窗不透明度（0..255），给 Toast 淡入淡出用：走 ULW 的全局
+        alpha，不碰 SetLayeredWindowAttributes——两者混用会让后续的
+        UpdateLayeredWindow 直接失败。
         """
         w, h = img.size
         fresh = self._dib_size != (w, h)
@@ -4100,7 +4223,8 @@ class SnipApp(object):
         size = SIZE(w, h)
         dst = POINT(x, y)
         src = POINT(0, 0)
-        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+        a = max(0, min(255, int(alpha)))
+        blend = BLENDFUNCTION(AC_SRC_OVER, 0, a, AC_SRC_ALPHA)
         ok = user32.UpdateLayeredWindow(
             hwnd, self.hdc_screen, ctypes.byref(dst), ctypes.byref(size),
             self._dib_dc, ctypes.byref(src), 0, ctypes.byref(blend), ULW_ALPHA,
@@ -4121,53 +4245,164 @@ class SnipApp(object):
         self._dib_old = None
 
     # ------------------------------------------------------------ 提示条
-    def show_toast(self, text, seconds=2.6, level=None):
+    TOAST_MAX_Q = 4         # 排队上限：再多就丢最老的，别越积越多
+    TOAST_FADE_IN = 0.18
+    TOAST_FADE_OUT = 0.26
+
+    def _toast_img(self, text, level=None):
+        f = _font(15)
+        pad_x, pad_y = 18, 12
+        tmp = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        box = tmp.textbbox((0, 0), text, font=f)
+        tw, th = box[2] - box[0], box[3] - box[1]
+        dot = 18 if level else 0
+        w, h = tw + pad_x * 2 + dot, th + pad_y * 2
+        img = Image.new("RGB", (w, h), (28, 28, 30))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([0, 0, w - 1, h - 1], radius=10, fill=(28, 28, 30))
+        if level:
+            # 绿=完整 / 黄=有缺口 / 红=失败，一眼看出这张图能不能用
+            color = {"ok": (52, 211, 153), "warn": (251, 191, 36),
+                     "fail": (248, 113, 113)}.get(level, (52, 211, 153))
+            cy = h // 2
+            d.ellipse([pad_x - 2, cy - 4, pad_x + 6, cy + 4], fill=color)
+        d.text((pad_x + dot, pad_y - box[1]), text, font=f,
+               fill=(240, 240, 242))
+        return img
+
+    def _toast_work_area(self):
+        """主显示器工作区 (x1, y1, x2, y2)：任务栏之外的可用区域。
+
+        用 rcWork 而不是整屏矩形——否则提示条会压在任务栏上（任务栏在底部
+        时正好被盖掉一半）。拿不到就退回整屏，至少不会崩。
+        """
         try:
-            f = _font(15)
-            pad_x, pad_y = 18, 12
-            tmp = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-            box = tmp.textbbox((0, 0), text, font=f)
-            tw, th = box[2] - box[0], box[3] - box[1]
-            dot = 18 if level else 0
-            w, h = tw + pad_x * 2 + dot, th + pad_y * 2
-            img = Image.new("RGB", (w, h), (28, 28, 30))
-            d = ImageDraw.Draw(img)
-            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=10, fill=(28, 28, 30))
-            if level:
-                # 绿=完整 / 黄=有缺口 / 红=失败，一眼看出这张图能不能用
-                color = {"ok": (52, 211, 153), "warn": (251, 191, 36),
-                         "fail": (248, 113, 113)}.get(level, (52, 211, 153))
-                cy = h // 2
-                d.ellipse([pad_x - 2, cy - 4, pad_x + 6, cy + 4], fill=color)
-            d.text((pad_x + dot, pad_y - box[1]), text, font=f,
-                   fill=(240, 240, 242))
-
-            if self.toast_hwnd:
-                user32.DestroyWindow(self.toast_hwnd)
-                self.toast_hwnd = None
-
             sw = user32.GetSystemMetrics(SM_CXSCREEN)
             sh = user32.GetSystemMetrics(SM_CYSCREEN)
-            x, y = sw - w - 28, sh - h - 72
+            hmon = user32.MonitorFromPoint(POINT(sw // 2, sh // 2),
+                                           MONITOR_DEFAULTTONEAREST)
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                r = mi.rcWork
+                if (r.right - r.left) > 240 and (r.bottom - r.top) > 160:
+                    return (int(r.left), int(r.top),
+                            int(r.right), int(r.bottom))
+        except Exception:
+            pass
+        try:
+            return (0, 0, user32.GetSystemMetrics(SM_CXSCREEN),
+                    user32.GetSystemMetrics(SM_CYSCREEN))
+        except Exception:
+            return (0, 0, 1920, 1080)
 
-            hwnd = self._create_window(
-                w, h, x, y,
-                WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                None,
-            )
-            if not hwnd:
-                return
-            self.toast_hwnd = hwnd
-            self._paint(hwnd, img, x, y)
-            user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
-            self.toast_deadline = time.time() + seconds
+    def _toast_place(self, w, h):
+        """提示条摆位：工作区右下角，避开任务栏。"""
+        x1, y1, x2, y2 = self._toast_work_area()
+        x = max(x1 + 8, x2 - w - 28)
+        y = max(y1 + 8, y2 - h - 20)
+        return x, y
+
+    def show_toast(self, text, seconds=2.6, level=None):
+        """提示条进队列：正在显示时排队，等它淡出后再弹下一条。
+
+        以前是「新的直接顶掉旧的」，连续两条（比如保存完又报错）时前一条
+        根本看不见。现在按顺序放，队列最多 TOAST_MAX_Q 条。
+        """
+        try:
+            q = self._toast_q
+            cur_txt = (self._toast_cur or {}).get("text")
+            if (q and q[-1].get("text") == text) or (not q and cur_txt == text):
+                return                      # 紧接着同一条不重复排
+            if len(q) >= self.TOAST_MAX_Q:
+                q.pop(0)                    # 队列满了丢最老的
+            q.append(dict(text=text, seconds=float(seconds), level=level))
+            if not self.toast_hwnd:
+                self._toast_next()
         except Exception:
             log("toast error:\n" + traceback.format_exc())
 
-    def _hide_toast(self):
-        if self.toast_hwnd:
-            user32.DestroyWindow(self.toast_hwnd)
+    def _toast_next(self):
+        """弹出队列里的下一条；队列空就什么都不做。"""
+        q = self._toast_q
+        if not q:
+            self._toast_cur = None
+            return
+        item = q.pop(0)
+        img = self._toast_img(item["text"], item["level"])
+        w, h = img.size
+        x, y = self._toast_place(w, h)
+        hwnd = self._create_window(
+            w, h, x, y,
+            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            None,
+        )
+        if not hwnd:
+            self._toast_cur = None
+            return
+        self.toast_hwnd = hwnd
+        self._toast_cur = dict(text=item["text"], img=img, x=x, y=y, w=w, h=h,
+                               t0=time.time(), secs=item["seconds"],
+                               alpha=-1, shown=False)
+        self.toast_deadline = self._toast_cur["t0"] + item["seconds"]
+        self._toast_apply(0)
+
+    def _toast_apply(self, alpha):
+        """按给定不透明度重画当前提示条（淡入淡出就靠它）。"""
+        cur = self._toast_cur
+        if not cur or not self.toast_hwnd:
+            return
+        a = max(0, min(255, int(alpha)))
+        if a == cur.get("alpha"):
+            return
+        self._paint(self.toast_hwnd, cur["img"], cur["x"], cur["y"], alpha=a)
+        cur["alpha"] = a
+        if a > 0 and not cur.get("shown"):
+            user32.ShowWindow(self.toast_hwnd, SW_SHOWNOACTIVATE)
+            cur["shown"] = True
+
+    def _toast_tick(self):
+        """主循环每轮调用：淡入 → 停留 → 淡出 → 弹下一条。"""
+        cur = self._toast_cur
+        if not cur:
+            if self._toast_q and not self.toast_hwnd:
+                self._toast_next()
+            return
+        if not self.toast_hwnd or not user32.IsWindow(self.toast_hwnd):
+            # 窗口已经没了（比如被别处销毁）：直接接下一条
             self.toast_hwnd = None
+            self._toast_cur = None
+            self._toast_next()
+            return
+        now = time.time()
+        el = now - cur["t0"]
+        left = cur["secs"] - el
+        if left <= 0:
+            self._hide_toast()
+            self._toast_next()
+            return
+        # 很短的提示条必须压缩淡入淡出：否则两段加起来比总时长还长，
+        # 整条永远到不了满不透明，等于一直半透明地闪一下。
+        fin = min(self.TOAST_FADE_IN, cur["secs"] * 0.3)
+        fout = min(self.TOAST_FADE_OUT, cur["secs"] * 0.3)
+        if el < fin:
+            a = 255.0 * el / fin
+        elif left < fout:
+            a = 255.0 * left / fout
+        else:
+            a = 255.0
+        self._toast_apply(a)
+
+    def _hide_toast(self, clear_queue=False):
+        if self.toast_hwnd:
+            try:
+                user32.DestroyWindow(self.toast_hwnd)
+            except Exception:
+                log("toast destroy error:\n" + traceback.format_exc())
+            self.toast_hwnd = None
+        self._toast_cur = None
+        if clear_queue:
+            self._toast_q = []
 
     # ------------------------------------------------------------ 截图流程
     def start_capture(self):
@@ -4175,8 +4410,8 @@ class SnipApp(object):
             return
         try:
             self._update_metrics()
-            # 先把提示条收掉，避免被拍进图里
-            self._hide_toast()
+            # 先把提示条收掉，避免被拍进图里（排队的也一起清掉）
+            self._hide_toast(clear_queue=True)
             time.sleep(0.06)
 
             self.full = ImageGrab.grab(all_screens=True).convert("RGB")
@@ -4205,11 +4440,14 @@ class SnipApp(object):
             self.sel = None
             self.sel_kind = ""
             self.tb_hover = None
+            self._mag_key = None
+            self.mouse_pt = None
             # 一进来就识别鼠标下的窗口，省掉先动一下鼠标
             try:
                 pt = POINT()
                 user32.GetCursorPos(ctypes.byref(pt))
-                self._update_hover((pt.x - self.vx, pt.y - self.vy))
+                self.mouse_pt = (pt.x - self.vx, pt.y - self.vy)
+                self._update_hover(self.mouse_pt)
             except Exception:
                 pass
 
@@ -4219,6 +4457,8 @@ class SnipApp(object):
             self._frame = None
             self._prev_rects = []
             self._ov_create()
+            # 一进来就把悬停高亮和放大镜画出来，不必等鼠标先动一下
+            self.need_render = True
         except Exception:
             log("start_capture error:\n" + traceback.format_exc())
             self._cleanup_capture()
@@ -4591,7 +4831,7 @@ class SnipApp(object):
 
         mk("bright")
         mk("dim")
-        for name in ("chrome", "tag", "tb", "hint"):
+        for name in ("chrome", "tag", "mag", "tb", "hint"):
             mk(name, show=False)
         self._ov = ov          # 先挂上，后面 _ov_paint 要用
         _OWN_HWNDS.clear()
@@ -4614,8 +4854,9 @@ class SnipApp(object):
         user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
         self.hwnd = hwnd
         _OWN_HWNDS.add(hwnd)
-        # 明确层叠顺序：bright < dim < 装饰 < 输入
-        order = ["bright", "dim", "chrome", "tag", "tb", "hint"]
+        # 明确层叠顺序：bright < dim < 装饰 < 放大镜 < 工具条/提示条 < 输入
+        # 放大镜压在红框之上，但工具条和提示条要永远看得见（它们是操作入口）。
+        order = ["bright", "dim", "chrome", "tag", "mag", "tb", "hint"]
         for name in order:
             st = ov[name]
             if st["hwnd"]:
@@ -4705,6 +4946,86 @@ class SnipApp(object):
         if self.hover_rect:
             return tuple(self.hover_rect)
         return None
+
+    # ------------------------------------------------------------ 放大镜
+    MAG_Z = 8            # 放大倍数
+    MAG_SW = 21          # 取样区域宽（源像素）
+    MAG_SH = 15          # 取样区域高（源像素）
+    MAG_FOOT = 22        # 底部读数条高度
+
+    def _mag_want(self):
+        """放大镜此刻该不该出现。
+
+        只在「正在挑范围」的时候出现：框已经定好、工具条在等点击时收起来，
+        免得挡住按钮；长截图框阶段同理。
+        """
+        if not getattr(self, "magnifier", True) or not self.full:
+            return False
+        if self.long_rect:
+            return False
+        if self.sel and not self.dragging:
+            return False
+        return True
+
+    def _mag_img(self, px, py):
+        """px/py 是屏幕坐标。返回放大镜位图（RGB）。
+
+        取样窗口越界时用黑边补齐——否则贴边选区时放大镜会缺一块，看着像 bug。
+        """
+        Z, SW, SH = self.MAG_Z, self.MAG_SW, self.MAG_SH
+        fw, fh = self.full.size
+        cx, cy = int(px - self.vx), int(py - self.vy)
+        x0, y0 = cx - SW // 2, cy - SH // 2
+        src = Image.new("RGB", (SW, SH), (0, 0, 0))
+        sx0, sy0 = max(0, x0), max(0, y0)
+        sx1, sy1 = min(fw, x0 + SW), min(fh, y0 + SH)
+        if sx1 > sx0 and sy1 > sy0:
+            src.paste(self.full.crop((sx0, sy0, sx1, sy1)), (sx0 - x0, sy0 - y0))
+        zoom = src.resize((SW * Z, SH * Z), Image.NEAREST)
+        bw, foot = 2, self.MAG_FOOT
+        W, H = SW * Z + bw * 2, SH * Z + bw * 2 + foot
+        img = Image.new("RGB", (W, H), (28, 28, 30))
+        img.paste(zoom, (bw, bw))
+        d = ImageDraw.Draw(img)
+        # 像素网格：一格一个源像素，方便数边
+        for i in range(1, SW):
+            d.line([bw + i * Z, bw, bw + i * Z, bw + SH * Z], fill=(64, 64, 70))
+        for j in range(1, SH):
+            d.line([bw, bw + j * Z, bw + SW * Z, bw + j * Z], fill=(64, 64, 70))
+        # 准星：十字线 + 中心格描红
+        ccx, ccy = bw + (SW // 2) * Z, bw + (SH // 2) * Z
+        d.line([bw, ccy + Z // 2, W - bw, ccy + Z // 2], fill=ACCENT)
+        d.line([ccx + Z // 2, bw, ccx + Z // 2, bw + SH * Z], fill=ACCENT)
+        d.rectangle([ccx, ccy, ccx + Z - 1, ccy + Z - 1], outline=ACCENT)
+        # 读数：屏幕坐标 + 色值
+        try:
+            r, g, b = self.full.getpixel(
+                (max(0, min(fw - 1, cx)), max(0, min(fh - 1, cy))))
+        except Exception:
+            r = g = b = 0
+        text = "%d, %d  #%02X%02X%02X" % (int(px), int(py), r, g, b)
+        f = _font(12)
+        tb = d.textbbox((0, 0), text, font=f)
+        tx = max(4, (W - (tb[2] - tb[0])) // 2)
+        ty = bw + SH * Z + (foot - (tb[3] - tb[1])) // 2 - tb[1]
+        d.text((tx, ty), text, font=f, fill=(240, 240, 242))
+        return img
+
+    def _mag_place(self, px, py, w, h):
+        """放大镜贴边自动翻转：默认在光标右下，放不下就换到左边/上边。
+
+        永远不盖住光标本身——放大镜是给「看清光标周围」的，盖住就本末倒置了。
+        """
+        off = 22
+        x = px + off
+        y = py + off
+        if x + w > self.vx + self.vw - 4:
+            x = px - off - w
+        if y + h > self.vy + self.vh - 4:
+            y = py - off - h
+        x = max(self.vx + 4, min(int(x), self.vx + self.vw - w - 4))
+        y = max(self.vy + 4, min(int(y), self.vy + self.vh - h - 4))
+        return x, y
 
     def _ov_layout(self):
         """每帧：压暗层挖洞 + 摆放装饰窗。零像素运算。
@@ -4805,6 +5126,26 @@ class SnipApp(object):
         else:
             self._ov_place("hint", 0, 0, 1, 1, show=False)
 
+        # 6) 放大镜（只在挑范围/拖框时出现；内容跟着光标走）
+        st = ov.get("mag")
+        if st and st.get("hwnd"):
+            mp = self.mouse_pt
+            if self._mag_want() and mp:
+                px, py = int(mp[0] + self.vx), int(mp[1] + self.vy)
+                key = (px, py)
+                if st.get("key") != key or not st["visible"] \
+                        or not st.get("size"):
+                    self._ov_paint("mag", self._mag_img(px, py))
+                    st["key"] = key
+                if st.get("size"):
+                    mw, mh = st["size"]
+                    mx, my = self._mag_place(px, py, mw, mh)
+                    self._ov_place("mag", mx, my, mw, mh)
+                else:
+                    self._ov_place("mag", 0, 0, 1, 1, show=False)
+            else:
+                self._ov_place("mag", 0, 0, 1, 1, show=False)
+
     # ------------------------------------------------------------ 选区手柄
     def _handle_hit(self, pt):
         """选区已定时：命中手柄返回 ('resize', 方位)，命中框内返回 ('move', None)。"""
@@ -4853,6 +5194,60 @@ class SnipApp(object):
         nx2 = min(self.vx + self.vw, nx2)
         ny2 = min(self.vy + self.vh, ny2)
         self.sel = (nx1, ny1, nx2, ny2)
+
+    def _nudge_sel(self, vk, step=1, whole=False):
+        """方向键微调选区。返回是否真的调了。
+
+        默认移动「离光标最近的那条边」——你把鼠标停在哪个角，就是想调那个角。
+        whole=True（Ctrl）时整体平移。step 由 Shift 决定：1 或 10。
+
+        最小边长 16px，且四条边都不会被推出虚拟屏幕。
+        """
+        if not self.sel:
+            return False
+        dx = dy = 0
+        if vk == VK_LEFT:
+            dx = -step
+        elif vk == VK_RIGHT:
+            dx = step
+        elif vk == VK_UP:
+            dy = -step
+        elif vk == VK_DOWN:
+            dy = step
+        else:
+            return False
+        step = max(1, int(step))
+        x1, y1, x2, y2 = [int(v) for v in self.sel]
+        vx, vy = self.vx, self.vy
+        vx2, vy2 = vx + self.vw, vy + self.vh
+        MIN = 16
+        if whole:
+            w, h = x2 - x1, y2 - y1
+            nx1 = min(max(vx, x1 + dx), max(vx, vx2 - w))
+            ny1 = min(max(vy, y1 + dy), max(vy, vy2 - h))
+            self.sel = (nx1, ny1, nx1 + w, ny1 + h)
+            self.need_render = True
+            return True
+        mp = self.mouse_pt
+        mx = (mp[0] + vx) if mp else (x1 + x2) // 2
+        my = (mp[1] + vy) if mp else (y1 + y2) // 2
+        if dx:
+            # 只在同轴的两条边里挑：按左右就调左右边，不去动上下
+            if abs(mx - x1) <= abs(mx - x2):
+                nx1 = min(max(vx, x1 + dx), x2 - MIN)
+                self.sel = (nx1, y1, x2, y2)
+            else:
+                nx2 = max(min(vx2, x2 + dx), x1 + MIN)
+                self.sel = (x1, y1, nx2, y2)
+        else:
+            if abs(my - y1) <= abs(my - y2):
+                ny1 = min(max(vy, y1 + dy), y2 - MIN)
+                self.sel = (x1, ny1, x2, y2)
+            else:
+                ny2 = max(min(vy2, y2 + dy), y1 + MIN)
+                self.sel = (x1, y1, x2, ny2)
+        self.need_render = True
+        return True
 
     def render(self):
         """选区界面的每帧刷新：只改窗口区域和装饰窗位置，不重画像素。"""
@@ -5085,13 +5480,17 @@ class SnipApp(object):
             user32.DestroyWindow(self.hwnd)
 
     # ------------------------------------------------------------ 滚动长截图
-    def _build_long_frame(self, w, h, text, side="top"):
+    def _build_long_frame(self, w, h, text, side="top", progress=None,
+                          hover=False):
         """画提示框：外圈一行状态条 + 红框，中间完全透明。
 
-        返回 (图, 截图区在图里的纵向起点)。状态条放在截图区**外面**：
-        上方没地方就放下面。绝不通过缩小截图区来腾位置——那会直接吃掉
-        画面顶部，而且状态条文字每帧都在变，正是固定栏被逐段贴进长图的
-        根源。
+        返回 (图, 截图区在图里的纵向起点, 取消按钮在图里的矩形)。
+        状态条放在截图区**外面**：上方没地方就放下面。绝不通过缩小截图区来
+        腾位置——那会直接吃掉画面顶部，而且状态条文字每帧都在变，正是固定栏
+        被逐段贴进长图的根源。
+
+        progress 是 0..1 的进度（None = 拿不到真值，画成滚动的条纹）；按钮在
+        状态条右端，悬停时变亮。按钮和进度条都只占状态条，不碰截图区。
         """
         bw, pad_top = 3, 38
         W = w + bw * 2
@@ -5105,17 +5504,51 @@ class SnipApp(object):
         else:
             cy = bw * 2            # 上面同样要让出 bw 行给上边框
             bar = [0, H - bar_h - 1, W - 1, H - 1]
+        by = bar[1]
         d.rounded_rectangle(bar, radius=9, fill=(28, 28, 30, 240))
-        f = _font_fit(d, text, W - 20)
+        # 取消按钮：贴状态条右端
+        btn_w, btn_h = 58, bar_h - 12
+        bx1 = W - 8
+        bx0 = bx1 - btn_w
+        by0 = by + 5
+        btn = (bx0, by0, btn_w, btn_h)
+        d.rounded_rectangle([bx0, by0, bx1 - 1, by0 + btn_h - 1], radius=6,
+                            fill=(200, 54, 56) if hover else (120, 40, 42))
+        label = T("long_cancel_btn")
+        fb = _font(12)
+        tb = d.textbbox((0, 0), label, font=fb)
+        d.text((bx0 + (btn_w - (tb[2] - tb[0])) // 2,
+                by0 + (btn_h - (tb[3] - tb[1])) // 2 - tb[1]),
+               label, font=fb, fill=(250, 250, 252))
+        # 状态文字：给按钮让出位置，窄框自动缩字号
+        f = _font_fit(d, text, W - 20 - btn_w - 10)
         tb = d.textbbox((0, 0), text, font=f)
-        d.text((10, bar[1] + (bar_h - (tb[3] - tb[1])) // 2 - tb[1]), text,
+        d.text((10, by + (bar_h - (tb[3] - tb[1])) // 2 - tb[1] - 3), text,
                font=f, fill=(240, 240, 242))
+        # 进度条：贴在状态条最底下 3 行，文字和按钮都不占这一条
+        py0, py1 = by + bar_h - 6, by + bar_h - 3
+        px0, px1 = 8, W - 9
+        d.rectangle([px0, py0, px1, py1], fill=(62, 62, 68))
+        if progress is not None:
+            pw = int((px1 - px0) * max(0.0, min(1.0, float(progress))))
+            if pw > 0:
+                d.rectangle([px0, py0, px0 + pw, py1], fill=ACCENT + (255,))
+        else:
+            # 拿不到真值（滚轮通道 / 自绘窗口）：画一组向右滚的斜条纹，
+            # 至少让人看得出「它还在跑」，而不是卡住了
+            phase = int(time.time() * 36) % 26
+            x = px0 - 26 + phase
+            while x < px1:
+                x0, x1 = max(px0, x), min(px1, x + 12)
+                if x1 > x0:
+                    d.rectangle([x0, py0, x1, py1], fill=ACCENT + (255,))
+                x += 26
         # 红框必须画在截图区**外面**：PIL 的描边是向内生长的，若从 cy 起画，
         # 上边那 bw 行正好压住截图区第 1~bw 行；下边同理压住最后几行。
         # 结果就是每一段条带的首/尾都带一条红线（向下时 sb=0 尤其明显）。
         d.rectangle([0, cy - bw, W - 1, cy + h + bw - 1],
                     outline=ACCENT + (255,), width=bw)
-        return img, cy
+        return img, cy, btn
 
     @staticmethod
     def _bar_side(rect, vy, vh):
@@ -5130,7 +5563,7 @@ class SnipApp(object):
     def _show_long_frame(self, rect, side="top"):
         x, y, w, h = rect
         bw = 3
-        img, cy = self._build_long_frame(w, h, T("long_pick"), side)
+        img, cy, btn = self._build_long_frame(w, h, T("long_pick"), side)
         px, py = x - bw, y - cy
         hwnd = self._create_window(
             img.width, img.height, px, py,
@@ -5142,15 +5575,54 @@ class SnipApp(object):
             return None
         self._paint(hwnd, img, px, py)
         user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        self.long_frame_hwnd = hwnd
+        self._long_frame_state = dict(rect=rect, text=T("long_pick"),
+                                      side=side, progress=None)
+        # 按钮矩形存**窗口客户区坐标**：WM_LBUTTONDOWN 给的就是客户区坐标，
+        # 存屏幕坐标还得每次换算，容易错。
+        self._long_btn_rect = tuple(btn)
+        self._long_btn_hover = False
         return hwnd
 
-    def _update_long_frame(self, hwnd, rect, text, side="top"):
+    def _update_long_frame(self, hwnd, rect, text, side="top", progress=None):
         if not hwnd or not user32.IsWindow(hwnd):
             return
         x, y, w, h = rect
         bw = 3
-        img, cy = self._build_long_frame(w, h, text, side)
-        self._paint(hwnd, img, x - bw, y - cy)
+        img, cy, btn = self._build_long_frame(w, h, text, side, progress,
+                                              self._long_btn_hover)
+        px, py = x - bw, y - cy
+        self._paint(hwnd, img, px, py)
+        self._long_frame_state = dict(rect=rect, text=text, side=side,
+                                      progress=progress)
+        self._long_btn_rect = tuple(btn)
+
+    def _long_btn_hit(self, pt):
+        """pt 是窗口客户区坐标；命中取消按钮返回 True。"""
+        r = self._long_btn_rect
+        if not r:
+            return False
+        return (r[0] <= pt[0] < r[0] + r[2]
+                and r[1] <= pt[1] < r[1] + r[3])
+
+    def _long_frame_click(self, pt):
+        """长截图提示框上点「取消」：等价于按 Esc。"""
+        if self._long_btn_hit(pt):
+            self._long_cancel = True
+            log("long cancel by button")
+            return True
+        return False
+
+    def _long_frame_hover(self, pt):
+        """鼠标在提示框上移动：按钮悬停态变化时重画一次。"""
+        hot = self._long_btn_hit(pt)
+        if hot == self._long_btn_hover:
+            return
+        self._long_btn_hover = hot
+        st = self._long_frame_state
+        if st and self.long_frame_hwnd:
+            self._update_long_frame(self.long_frame_hwnd, st["rect"],
+                                    st["text"], st["side"], st["progress"])
 
     @staticmethod
     def _destroy_long_frame(hwnd):
@@ -5382,6 +5854,7 @@ class SnipApp(object):
         time.sleep(0.2)
 
         frame = self._show_long_frame(rect, side)
+        self._long_cancel = False
         # 丢掉进入长截图之前排队的热键消息：否则启动时那一下 Ctrl+Alt+A
         # 会在第一帧就被当成「再按一次 = 完成」，看起来就是一点就断
         drain = MSG()
@@ -5411,6 +5884,11 @@ class SnipApp(object):
         finally:
             ad.close()            # 卸载键盘钩子，避免影响全局输入
             self._destroy_long_frame(frame)
+            self.long_frame_hwnd = None
+            self._long_btn_rect = None
+            self._long_frame_state = None
+            self._long_btn_hover = False
+            self._long_cancel = False
 
         if out is None:
             log("long aborted reason=%s" % shot.reason)
@@ -5497,9 +5975,20 @@ class SnipApp(object):
                 user32.SetCursor(self.hcursor)
                 return 1
 
+            # 长截图提示框：只响应「取消」按钮的点击和悬停。
+            # 其它消息照常交给 DefWindowProc，别在这里乱吞。
+            if hwnd and hwnd == self.long_frame_hwnd:
+                if msg == WM_LBUTTONDOWN:
+                    self._long_frame_click(self._xy(lparam))
+                    return 0
+                if msg == WM_MOUSEMOVE:
+                    self._long_frame_hover(self._xy(lparam))
+                    return 0
+
             if hwnd == self.hwnd and self.hwnd:
                 if msg == WM_LBUTTONDOWN:
                     pt = self._xy(lparam)
+                    self.mouse_pt = pt
                     if self.sel:
                         hit = self._toolbar_hit(pt)
                         if hit:
@@ -5536,6 +6025,7 @@ class SnipApp(object):
                     return 0
                 if msg == WM_MOUSEMOVE:
                     pt = self._xy(lparam)
+                    self.mouse_pt = pt
                     if self.dragging and self.drag_kind:
                         self.cur_pt = pt
                         self._drag_sel(pt)
@@ -5558,6 +6048,9 @@ class SnipApp(object):
                         pass          # 框已定：不再跟着鼠标改高亮，免得看花眼
                     else:
                         self._update_hover(pt)
+                    # 放大镜跟着光标走：每帧都要重画（内容变了，位置也变了）
+                    if self._mag_want():
+                        self.need_render = True
                     return 0
                 if msg == WM_LBUTTONUP:
                     if self.dragging and self.drag_kind:
@@ -5610,26 +6103,42 @@ class SnipApp(object):
                         return 0
                     return 0
                 if msg == WM_KEYDOWN and wparam in (VK_SPACE, VK_RETURN,
-                                                     VK_UP, VK_DOWN):
-                    # 有选区：回车=复制，空格/↓=长截图↓，↑=长截图↑
+                                                    VK_UP, VK_DOWN,
+                                                    VK_LEFT, VK_RIGHT):
+                    # 有选区：回车=复制，空格=长截图↓，Shift+空格=长截图↑，
+                    #         方向键=微调（1px，Shift=10px，Ctrl=整体移动）
                     # 没选区：空格仍是老的「出预填长截图框」；长截图框已出时
-                    # 回车/空格=确认开截
+                    #         回车/空格/方向键=确认开截
                     if self.long_rect:
                         self._confirm_long()
                     elif self.sel:
                         if wparam == VK_RETURN:
                             self.action = "copy_sel"
                             user32.DestroyWindow(hwnd)
+                        elif wparam in (VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN):
+                            shift = bool(user32.GetAsyncKeyState(VK_SHIFT)
+                                         & 0x8000)
+                            ctrl = bool(user32.GetAsyncKeyState(VK_CONTROL)
+                                        & 0x8000)
+                            self._nudge_sel(wparam, 10 if shift else 1, ctrl)
                         elif not self.long_enabled:
                             self._flash_hint(T("hint_long_off"))
+                        elif user32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
+                            self._start_long_from_sel(-1)
                         else:
-                            self._start_long_from_sel(
-                                -1 if wparam == VK_UP else 1)
+                            self._start_long_from_sel(1)
                     elif wparam == VK_SPACE:
                         if self.long_enabled:
                             self._prefill_long()
                         else:
                             self._flash_hint(T("hint_long_off"))
+                    return 0
+                if msg == WM_KEYDOWN and wparam == VK_M:
+                    # 放大镜临时开关：只影响本次截图，不写配置
+                    self.magnifier = not self.magnifier
+                    self._flash_hint(T("mag_on") if self.magnifier
+                                     else T("mag_off"))
+                    self.need_render = True
                     return 0
                 if msg == WM_RBUTTONDOWN:
                     self.cancel_capture()
@@ -5717,9 +6226,8 @@ class SnipApp(object):
             if self.tray_readd_at:
                 self._poll_tray_readd()
 
-            # 提示条超时
-            if self.toast_hwnd and time.time() >= self.toast_deadline:
-                self._hide_toast()
+            # 提示条：淡入 / 停留 / 淡出 / 弹下一条
+            self._toast_tick()
 
             if not got:
                 time.sleep(0.006)
@@ -5732,7 +6240,7 @@ class SnipApp(object):
         except Exception:
             pass
         _emergency_clear_layers()
-        self._hide_toast()
+        self._hide_toast(clear_queue=True)
         self._remove_tray()
         self._release_dib()
         os._exit(0)
