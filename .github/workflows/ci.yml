@@ -36,5 +36,8 @@ jobs:
           python tests/offline/verify_settings.py
           python tests/offline/verify_long_toggle.py
 
+      - name: 选区界面不会锁死电脑
+        run: python tests/offline/verify_nolock.py
+
       - name: 脱敏与诊断包
         run: python tests/offline/verify_diag.py
