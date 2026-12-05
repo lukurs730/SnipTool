@@ -48,5 +48,8 @@ jobs:
       - name: Phase 3（设置窗口 DPI / 深色模式）
         run: python tests/offline/verify_phase3.py
 
+      - name: Phase 4（UIA 位置源）
+        run: python tests/offline/verify_phase4.py
+
       - name: 脱敏与诊断包
         run: python tests/offline/verify_diag.py

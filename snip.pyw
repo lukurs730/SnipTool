@@ -65,7 +65,7 @@ def _data_path(name):
     return os.path.join(DATA_DIR, name)
 
 
-APP_VERSION = "1.12.0.0"
+APP_VERSION = "1.13.0.0"
 LOG_MAX_BYTES = 2 * 1024 * 1024        # 单文件上限，超了轮转
 LOG_KEEP = 3                            # snip.log / .1 / .2
 LOG_CHECK_EVERY = 64                    # 每写这么多次才 stat 一次
@@ -3079,6 +3079,17 @@ class LongShot(object):
         base_img = self.anchor_img
         base_pos = self._pos()
         notches = 0
+        # 适配器能给权威 unit_px 时优先用它（UIA 自己算得出），不要靠下面的
+        # 像素标定：高度重复内容上 shift 是周期混叠的错值（实测 px/notch 量成
+        # 4.0 而非 100），会把完全正确的 pos 换算成错的 unit_px，真值分支整条失效。
+        if self.unit_px <= 0:
+            try:
+                ex = self.ad.exact_unit_px()
+            except Exception:
+                ex = None
+            if ex and ex > 0:
+                self.unit_px = float(ex)
+                log("long unit_px from adapter=%.6f" % self.unit_px)
         if d > 0:
             self._say("long_auto", h=self.total, n=1, force=True)
         else:
@@ -3467,6 +3478,271 @@ class LongShot(object):
         return self.build()
 
 
+class _Guid(ctypes.Structure):
+    _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8)]
+
+    @classmethod
+    def parse(cls, s):
+        s = s.strip("{}")
+        p = s.split("-")
+        return cls(int(p[0], 16), int(p[1], 16), int(p[2], 16),
+                   (ctypes.c_ubyte * 8)(
+                       *[int(p[3][i:i + 2], 16) for i in (0, 2)]
+                       + [int(p[4][i:i + 2], 16)
+                          for i in (0, 2, 4, 6, 8, 10)]))
+
+
+# 这些 GUID 是从本机注册表实测读出来的（HKCR\CLSID、HKCR\Interface 的默认值），
+# 不是凭记忆写的 —— 记忆里的 IID 是错的。
+_CLSID_CUAUTOMATION = _Guid.parse("{FF48DBA4-60EF-4201-AA87-54103EEF594E}")
+_IID_IUAUTOMATION = _Guid.parse("{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}")
+_UIA_SCROLL_PATTERN_ID = 10004
+
+# vtable 槽位：全部由 .tools/ 下的探针实测 + 语义验证（不是照文档抄）。
+#   验证方式：QI 到 IUIAutomationTreeWalker / 用返回节点的原生窗口父子关系判定
+#   坑：TreeWalker 的 3~8 槽位全都返回元素，只看「hr=0 且有指针」会把
+#       GetParentElement 误判成 GetFirstChildElement；也不要试 9 以上（带
+#       CacheRequest 参数的变体，参数个数不对会破坏栈，实测直接 access violation）。
+_UIA_EFH = 6            # IUIAutomation::ElementFromHandle
+_UIA_CVW = 14           # IUIAutomation::get_ControlViewWalker
+_UIA_W_FIRST = 4        # TreeWalker::GetFirstChildElement
+_UIA_W_NEXT = 6         # TreeWalker::GetNextSiblingElement
+_UIA_E_GCP = 16         # Element::GetCurrentPattern
+_UIA_E_CT = 21          # Element::CurrentControlType
+_UIA_S_PCT = 6          # ScrollPattern::CurrentVerticalScrollPercent
+_UIA_S_VIEW = 8         # ScrollPattern::CurrentVerticalViewSize
+_UIA_S_SCROLLABLE = 10  # ScrollPattern::CurrentVerticallyScrollable (BOOL)
+_UIA_CT_DOCUMENT = 50030
+
+
+def _uia_vtbl(p):
+    return ctypes.cast(
+        p, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+
+
+def _uia_call(p, slot, restype, argtypes, *a):
+    f = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(
+        _uia_vtbl(p)[slot])
+    return f(p, *a)
+
+
+def _uia_release(p):
+    if p:
+        try:
+            _uia_call(p, 2, ctypes.c_ulong, [])
+        except Exception:
+            pass
+
+
+class UiaScroll(object):
+    """用 UIA ScrollPattern 读「自绘窗口」的滚动位置。
+
+    为什么需要它：Chromium / Electron / CEF 这类自绘窗口没有系统滚动接口，
+    wheel 通道只能靠像素测量位移 —— 高度重复的内容（表格、列表、代码块）
+    上会因周期混叠而量不准，引擎只能诚实停下。UIA 能给出**严格线性**的位置
+    真值（实测误差 0.00 px），正好补上这块。
+
+    安全边界（与 seek() 的教训一致）：
+      * 只当**位移候选**，仍要过 ≥90% 重叠区校验 —— 今天刚实测过 seek() 会
+        「报告成功但画面一像素没动」，新真值同样不能免检；
+      * 拿不到节点就返回 None，调用方退回原路径，绝不假装有真值。
+    """
+
+    def __init__(self, hwnd, view_h):
+        self.hwnd = hwnd
+        self.view_h = float(view_h)
+        self.auto = None
+        self.el = None
+        self.ok = False
+        self._unit_px = None
+
+    # ------------------------------------------------------------ 建立连接
+    def open(self):
+        """连上 UIA 并找到主文档的可滚动节点。成功返回 True。"""
+        try:
+            # 必须自己初始化：OleInitialize 只在长截图入口调过，模块被单独导入
+            # （测试 / 子进程）时没有它，CoCreateInstance 会返回
+            # CO_E_NOTINITIALIZED(0x800401F0)。重复初始化是安全的（引用计数）。
+            ole32.OleInitialize.restype = ctypes.c_long
+            ole32.OleInitialize.argtypes = [ctypes.c_void_p]
+            ole32.OleInitialize(None)
+            ole32.CoCreateInstance.restype = ctypes.c_long
+            ole32.CoCreateInstance.argtypes = [
+                ctypes.POINTER(_Guid), ctypes.c_void_p, wintypes.DWORD,
+                ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)]
+            p = ctypes.c_void_p()
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(_CLSID_CUAUTOMATION), None, 1,
+                ctypes.byref(_IID_IUAUTOMATION), ctypes.byref(p))
+            if hr != 0 or not p.value:
+                log("uia CoCreateInstance failed hr=0x%08X" % (hr & 0xFFFFFFFF))
+                return False
+            self.auto = p.value
+        except Exception:
+            log("uia init error:\n" + traceback.format_exc())
+            return False
+        # Chromium 要**连上客户端之后**才暴露完整 DOM 树：第一遍往往只扫到外壳
+        # （实测 WorkBuddy 上第 1 遍 10 个节点、第 2 遍 469 个），所以扫两遍。
+        for attempt in (1, 2):
+            try:
+                self.el = self._find_doc()
+            except Exception:
+                self.el = None
+            if self.el:
+                self.ok = True
+                return True
+            if attempt == 1:
+                time.sleep(0.4)
+        return False
+
+    def _find_doc(self, max_nodes=6000, max_depth=40):
+        """扫树挑主文档：ControlType 是 Document 且 ViewSize 最小。
+
+        页内常有一堆小滚动容器（热搜榜、轮播），它们的 ViewSize 也在 100 以下，
+        必须靠 ControlType 区分，否则会拿错节点。
+        """
+        root = ctypes.c_void_p()
+        hr = _uia_call(self.auto, _UIA_EFH, ctypes.c_long,
+                       [wintypes.HWND, ctypes.POINTER(ctypes.c_void_p)],
+                       self.hwnd, ctypes.byref(root))
+        if hr != 0 or not root.value:
+            return None
+        w = ctypes.c_void_p()
+        hr = _uia_call(self.auto, _UIA_CVW, ctypes.c_long,
+                       [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(w))
+        if hr != 0 or not w.value:
+            _uia_release(root.value)
+            return None
+
+        best = None
+        best_key = None
+        seen = 0
+        # 遍历期间**不能**释放节点：还要拿它去取子节点（use-after-free 会直接崩，
+        # 实测进程无任何输出就死掉）。全部留在 all_nodes 里，扫完统一释放。
+        all_nodes = []
+        queue = [(root.value, 0)]
+        while queue and seen < max_nodes:
+            el, depth = queue.pop(0)
+            seen += 1
+            all_nodes.append(el)
+            sc = self._read(el)
+            if sc and sc[0] and sc[2] < 99.5:
+                try:
+                    ct = ctypes.c_int(0)
+                    _uia_call(el, _UIA_E_CT, ctypes.c_long,
+                              [ctypes.POINTER(ctypes.c_int)],
+                              ctypes.byref(ct))
+                    ctv = int(ct.value)
+                except Exception:
+                    ctv = 0
+                key = (0 if ctv == _UIA_CT_DOCUMENT else 1, sc[2])
+                if best_key is None or key < best_key:
+                    best, best_key = el, key
+            if depth >= max_depth:
+                continue
+            child = self._step(w.value, _UIA_W_FIRST, el)
+            while child:
+                queue.append((child, depth + 1))
+                child = self._step(w.value, _UIA_W_NEXT, child)
+        _uia_release(w.value)
+        for n in all_nodes:
+            if n != best:
+                _uia_release(n)
+        return best
+
+    def _step(self, w, slot, node):
+        out = ctypes.c_void_p()
+        try:
+            hr = _uia_call(w, slot, ctypes.c_long,
+                           [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                           node, ctypes.byref(out))
+        except Exception:
+            return None
+        return out.value if hr == 0 and out.value else None
+
+    def _read(self, el):
+        """读 (可滚动?, 垂直百分比, 可视比例)；没有 ScrollPattern 返回 None。"""
+        pat = ctypes.c_void_p()
+        try:
+            hr = _uia_call(el, _UIA_E_GCP, ctypes.c_long,
+                           [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
+                           _UIA_SCROLL_PATTERN_ID, ctypes.byref(pat))
+        except Exception:
+            return None
+        if hr != 0 or not pat.value:
+            return None
+        try:
+            v = wintypes.BOOL(0)
+            _uia_call(pat, _UIA_S_SCROLLABLE, ctypes.c_long,
+                      [ctypes.POINTER(wintypes.BOOL)], ctypes.byref(v))
+            pct = ctypes.c_double(0.0)
+            hr2 = _uia_call(pat, _UIA_S_PCT, ctypes.c_long,
+                            [ctypes.POINTER(ctypes.c_double)],
+                            ctypes.byref(pct))
+            view = ctypes.c_double(0.0)
+            hr3 = _uia_call(pat, _UIA_S_VIEW, ctypes.c_long,
+                            [ctypes.POINTER(ctypes.c_double)],
+                            ctypes.byref(view))
+            if hr2 != 0 and hr3 != 0:
+                return None
+            return (bool(v.value), pct.value, view.value)
+        finally:
+            _uia_release(pat.value)
+
+    # ------------------------------------------------------------ 读数
+    def read(self):
+        if not self.ok or not self.el:
+            return None
+        try:
+            return self._read(self.el)
+        except Exception:
+            return None
+
+    def pos(self):
+        """伪单位位置 = pct × 1000（引擎的 unit_px 会换算成像素）。"""
+        sc = self.read()
+        if not sc or not sc[0]:
+            return None
+        return int(round(sc[1] * 1000.0))
+
+    def unit_px(self):
+        """1 个伪单位 = 多少像素。**权威值，不靠像素测量反推**。
+
+        引擎原来的标定是 `unit_px = shift / Δpos`，用的是像素量出来的 shift ——
+        高度重复内容上 shift 是周期混叠的错值（实测 px/notch 量成 4.0 而非 100），
+        于是把完全正确的 pos 换算成了错的 unit_px。这里用 UIA 自己的读数算：
+        总高 = 视口高 / (ViewSize/100)，可滚动范围 = 总高 − 视口高。
+        """
+        if self._unit_px is not None:
+            return self._unit_px
+        sc = self.read()
+        if not sc or sc[2] <= 0:
+            return None
+        total = self.view_h / (sc[2] / 100.0)
+        rng = total - self.view_h
+        if rng <= 0:
+            return None
+        self._unit_px = rng / 100000.0     # pos() 是 pct×1000
+        return self._unit_px
+
+    def progress(self):
+        sc = self.read()
+        if not sc or not sc[0]:
+            return None
+        return max(0.0, min(1.0, sc[1] / 100.0))
+
+    def close(self):
+        if self.el:
+            _uia_release(self.el)
+            self.el = None
+        if self.auto:
+            _uia_release(self.auto)
+            self.auto = None
+        self.ok = False
+
+
 class _LongAdapter(object):
     """LongShot 的 Win32 适配层：抓帧、让控件自己滚、画提示条、读按键。
 
@@ -3504,10 +3780,34 @@ class _LongAdapter(object):
         self._first = True
         self.hook = KeyHook()
         self.hook.install()
+        # wheel 通道（Chromium / Electron / CEF）没有系统滚动接口，位移只能靠
+        # 像素测量 —— 高度重复内容上会因周期混叠量不准而提前停下。用 UIA 补上
+        # 位置真值（实测严格线性、误差 0.00 px）。拿不到就退回原路径，不假装。
+        self.uia = None
+        if kind == "wheel" and target:
+            try:
+                u = UiaScroll(target, rect[3])
+                if u.open():
+                    self.uia = u
+                    log("long uia attached pct=%s view=%s unit_px=%s"
+                        % (u.read(), None, u.unit_px()))
+                else:
+                    u.close()
+            except Exception:
+                log("long uia attach failed:\n" + traceback.format_exc())
+                self.uia = None
 
     # ------------------------------------------------------------ 滚动条真值
     def pos(self):
-        """滚动条当前位置（单位数）。没有滚动条的窗口返回 None。"""
+        """滚动条当前位置（单位数）。没有滚动条的窗口返回 None。
+
+        wheel 通道走 UIA：返回 pct × 1000 的伪单位（引擎的 unit_px 会换算成像素）。
+        """
+        if self.uia:
+            try:
+                return self.uia.pos()
+            except Exception:
+                return None
         if self.kind != "vscroll" or not self.target:
             return None
         try:
@@ -3522,6 +3822,21 @@ class _LongAdapter(object):
             return int(si.nPos)
         except Exception:
             return None
+
+    def exact_unit_px(self):
+        """1 个 pos() 单位 = 多少像素。**权威值，拿不到返回 None**。
+
+        引擎原本靠 `unit_px = shift / Δpos` 标定，用的是像素量出来的 shift ——
+        高度重复内容上 shift 是周期混叠的错值（实测 px/notch 量成 4.0 而非 100），
+        于是把完全正确的 pos 换算成了错的 unit_px，真值分支整条失效。
+        UIA 能自己算出来（总高 = 视口高 / (ViewSize/100)），所以优先用它。
+        """
+        if self.uia:
+            try:
+                return self.uia.unit_px()
+            except Exception:
+                return None
+        return None
 
     def seek(self, units):
         """绝对定位到 units（等价于把滚动条拖到那一格）。
@@ -3555,12 +3870,22 @@ class _LongAdapter(object):
     # "LINE %04d"）：关掉时 29 段 / 3517px 就 unverified，打开后能拼完整页。
     use_pos_truth = True
 
+    # UIA 位置源（wheel 通道用）。类属性兜底：测试会用 __new__ 绕过 __init__
+    # 造适配器，没有实例属性时也不能抛 AttributeError。
+    uia = None
+
     def progress(self):
         """0..1 的滚动进度；拿不到真值返回 None（提示框画成滚动条纹）。
 
-        只有带滚动条的控件能算：nPos 相对「可滚动的最大位置」的比例。
-        滚轮通道（浏览器 / Electron）没有这种真值，绝不靠猜。
+        带滚动条的控件用 nPos 相对「可滚动的最大位置」的比例；
+        wheel 通道用 UIA 的 VerticalScrollPercent。两边都没有就返回 None，
+        绝不靠猜 —— 提示框会诚实地画成滚动条纹。
         """
+        if self.uia:
+            try:
+                return self.uia.progress()
+            except Exception:
+                return None
         if self.kind != "vscroll" or not self.target:
             return None
         try:
@@ -3580,6 +3905,12 @@ class _LongAdapter(object):
     def close(self):
         """长截图结束：务必卸载钩子，否则全局键盘会被一直拦截。"""
         self.hook.uninstall()
+        if self.uia:
+            try:
+                self.uia.close()
+            except Exception:
+                pass
+            self.uia = None
 
     # -------------------------------------------------- 抓帧
     def _covered(self):
