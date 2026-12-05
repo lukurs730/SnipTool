@@ -65,7 +65,7 @@ def _data_path(name):
     return os.path.join(DATA_DIR, name)
 
 
-APP_VERSION = "1.11.1.0"
+APP_VERSION = "1.12.0.0"
 LOG_MAX_BYTES = 2 * 1024 * 1024        # 单文件上限，超了轮转
 LOG_KEEP = 3                            # snip.log / .1 / .2
 LOG_CHECK_EVERY = 64                    # 每写这么多次才 stat 一次
@@ -117,7 +117,9 @@ STRINGS = {
         "dlg_cancel": "取消",
         "dlg_need_mod": "快捷键需包含 Ctrl / Alt / Shift / Win 至少一个",
         "dlg_long": "启用长截图（实验性）",
-        "dlg_long_hint": "关掉后工具条只留「复制 / 保存」，空格和方向键也不再长截图",
+        "dlg_long_hint": "关掉后工具条只留「复制 / 保存」，空格也不再进入长截图",
+        "dlg_theme": "深色界面（半选 = 跟随系统）",
+        "dlg_theme_hint": "跟随系统时，遮罩/工具条/提示条按 Windows 的深浅色主题切换",
         "hint_long_off": "长截图已在设置里关闭",
         "dlg_diag": "记录详细诊断（含窗口标题原文）",
         "dlg_diag_hint": "开启后日志会记录窗口标题原文，只存本机、不上传。\n排查完请关闭。",
@@ -209,7 +211,9 @@ STRINGS = {
         "dlg_cancel": "Cancel",
         "dlg_need_mod": "Hotkey needs at least one of Ctrl / Alt / Shift / Win",
         "dlg_long": "Enable long screenshot (experimental)",
-        "dlg_long_hint": "When off, the toolbar keeps only Copy / Save",
+        "dlg_long_hint": "When off, the toolbar keeps only Copy / Save and Space no longer starts a long capture",
+        "dlg_theme": "Dark UI (half-checked = follow system)",
+        "dlg_theme_hint": "When following the system, mask / toolbar / hints follow the Windows theme",
         "hint_long_off": "Long screenshot is off in Settings",
         "dlg_diag": "Verbose diagnostics (window titles)",
         "dlg_diag_hint": "Window titles will be logged as-is. Local only, never\nuploaded. Turn it off when you are done.",
@@ -304,6 +308,7 @@ def load_config():
         "hotkey_vk": DEFAULT_HOTKEY_VK,
         "long_enabled": True,
         "magnifier": True,
+        "theme": "auto",
         "diag_verbose": False,
         "diag_verbose_ts": 0,
         "diag_ack": 0,
@@ -335,6 +340,11 @@ def load_config():
         if isinstance(v, str):
             v = v.strip().lower() not in ("", "0", "false", "no", "off")
         cfg["magnifier"] = bool(v)
+
+        # 主题：auto / light / dark。写坏了就退回 auto（跟随系统）。
+        t = raw.get("theme", "auto")
+        t = str(t).strip().lower() if isinstance(t, str) else "auto"
+        cfg["theme"] = t if t in ("auto", "light", "dark") else "auto"
 
         # 诊断相关：老配置没有这些键，一律走默认值
         v = raw.get("diag_verbose", False)
@@ -1208,6 +1218,11 @@ IDC_LONG_HINT = 1010
 IDC_DIAG = 1011
 IDC_DIAG_EXPORT = 1012
 IDC_DIAG_HINT = 1013
+IDC_THEME = 1014
+IDC_THEME_HINT = 1015
+
+BS_AUTO3STATE = 0x00000006
+BST_INDETERMINATE = 2
 
 BM_SETCHECK = 0x00F1
 BM_GETCHECK = 0x00F0
@@ -1217,6 +1232,68 @@ BS_AUTOCHECKBOX = 0x00000003
 
 LRESULT = ctypes.c_ssize_t
 ACCENT = (255, 77, 79)
+
+# ---------------------------------------------------------------- 主题
+# 原来这些颜色是写死的（深色）。现在按系统主题切换：系统浅色时用浅色 chrome，
+# 深色时保持原来的观感。压暗强度两种主题都一样——它的作用是让选区亮起来。
+THEMES = {
+    "dark": {
+        "chrome_bg": (28, 28, 30),
+        "chrome_text": (240, 240, 242),
+        "chrome_outline": (96, 96, 102),
+        "btn_bg": (56, 56, 60),
+        "btn_hover": (86, 86, 92),
+        "btn_accent": (168, 42, 44),
+        "btn_accent_hover": (200, 54, 56),
+        "bar_bg": (28, 28, 30),
+        "bar_text": (240, 240, 242),
+        "bar_track": (62, 62, 68),
+        "cancel_bg": (120, 40, 42),
+        "cancel_hover": (200, 54, 56),
+        "dim": 0.45,
+    },
+    "light": {
+        "chrome_bg": (248, 248, 250),
+        "chrome_text": (28, 28, 30),
+        "chrome_outline": (188, 188, 196),
+        "btn_bg": (228, 228, 233),
+        "btn_hover": (206, 206, 214),
+        "btn_accent": (214, 58, 60),
+        "btn_accent_hover": (232, 82, 84),
+        "bar_bg": (248, 248, 250),
+        "bar_text": (28, 28, 30),
+        "bar_track": (206, 206, 212),
+        "cancel_bg": (196, 60, 62),
+        "cancel_hover": (226, 84, 86),
+        "dim": 0.45,
+    },
+}
+
+
+def system_dark_mode():
+    """Windows 是否处于深色主题（AppsUseLightTheme=0 即深色）。读不到按浅色。"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion"
+                            r"\Themes\Personalize") as k:
+            v, _t = winreg.QueryValueEx(k, "AppsUseLightTheme")
+            return int(v) == 0
+    except Exception:
+        return False
+
+
+def resolve_theme(cfg=None):
+    """配置项 theme：auto（默认，跟随系统）/ light / dark。"""
+    v = "auto"
+    try:
+        v = str((cfg or {}).get("theme", "auto")).strip().lower()
+    except Exception:
+        v = "auto"
+    if v in ("light", "dark"):
+        return v
+    return "dark" if system_dark_mode() else "light"
+
 
 
 # ---------------------------------------------------------------- 结构体
@@ -1777,6 +1854,131 @@ def set_dpi_aware():
         user32.SetProcessDPIAware()
     except Exception:
         pass
+
+
+def primary_dpi():
+    """主显示器的 DPI。进程是 per-monitor DPI aware，坐标都是物理像素，
+    所以布局必须自己按 DPI 换算——Windows 不会替我们缩放。"""
+    try:
+        hmon = user32.MonitorFromPoint(POINT(0, 0), MONITOR_DEFAULTTONEAREST)
+        dpi = ctypes.c_uint(0)
+        hr = ctypes.windll.shcore.GetDpiForMonitor(
+            hmon, 0, ctypes.byref(dpi), ctypes.byref(ctypes.c_uint(0)))
+        if hr == 0 and dpi.value:
+            return int(dpi.value)
+    except Exception:
+        pass
+    try:
+        return int(user32.GetDpiForSystem())
+    except Exception:
+        return 96
+
+
+def work_area():
+    """主显示器工作区 (x, y, w, h)：任务栏之外的可用区域。"""
+    try:
+        r = wintypes.RECT()
+        if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0):
+            return (int(r.left), int(r.top),
+                    int(r.right - r.left), int(r.bottom - r.top))
+    except Exception:
+        pass
+    try:
+        return (0, 0, int(user32.GetSystemMetrics(SM_CXSCREEN)),
+                int(user32.GetSystemMetrics(SM_CYSCREEN)))
+    except Exception:
+        return (0, 0, 1920, 1080)
+
+
+def _settings_layout_k(k, work_w=1920, work_h=1040):
+    """按缩放系数 k 排一次布局，返回 (客户区宽, 客户区高, {控件 id: (x,y,w,h)})。"""
+    def px(v):
+        return int(round(v * k))
+
+    pad = px(24)
+    cw = px(480)
+    # 窄屏兜底：不能超过工作区，但至少要放得下「浏览…」按钮和一行标签
+    cw = min(cw, max(px(380), int(work_w) - px(32)))
+    inner = cw - pad * 2
+
+    rects = {}
+    y = px(20)
+
+    # 保存位置：标签一行，输入框 + 浏览按钮同一行
+    rects[IDC_LBL_DIR] = (pad, y, inner, px(20))
+    y += px(24)
+    btn_w = px(84)
+    path_w = max(px(120), inner - btn_w - px(12))
+    rects[IDC_PATH] = (pad, y, path_w, px(26))
+    rects[IDC_BROWSE] = (pad + path_w + px(12), y, btn_w, px(26))
+    y += px(26) + px(22)
+
+    # 快捷键
+    rects[IDC_LBL_HK] = (pad, y, inner, px(20))
+    y += px(24)
+    rects[IDC_HOTKEY] = (pad, y, px(190), px(30))
+    y += px(30) + px(12)
+    rects[IDC_HINT] = (pad, y, inner, px(20))
+    y += px(20) + px(18)
+
+    # 长截图开关 + 说明
+    rects[IDC_LONG] = (pad, y, inner, px(24))
+    y += px(24) + px(2)
+    rects[IDC_LONG_HINT] = (pad + px(18), y, inner - px(18), px(20))
+    y += px(20) + px(8)
+
+    # 主题（三态：勾选=深色 / 未勾=浅色 / 半选=跟随系统）+ 说明
+    rects[IDC_THEME] = (pad, y, inner, px(24))
+    y += px(24) + px(2)
+    rects[IDC_THEME_HINT] = (pad + px(18), y, inner - px(18), px(20))
+    y += px(20) + px(8)
+
+    # 诊断：复选框与「导出」按钮同一行
+    export_w = px(120)
+    rects[IDC_DIAG] = (pad, y, max(px(160), inner - export_w - px(12)), px(22))
+    rects[IDC_DIAG_EXPORT] = (cw - pad - export_w, y - px(2), export_w, px(26))
+    y += px(22) + px(2)
+    rects[IDC_DIAG_HINT] = (pad + px(18), y, inner - px(18), px(40))
+    y += px(40) + px(16)
+
+    # 底部按钮：确定在左、取消在右
+    ok_w, cancel_w, bh = px(88), px(84), px(30)
+    rects[IDC_OK] = (cw - pad - cancel_w - px(10) - ok_w, y, ok_w, bh)
+    rects[IDC_CANCEL] = (cw - pad - cancel_w, y, cancel_w, bh)
+    y += bh + px(22)
+
+    return cw, y, rects
+
+
+def settings_scale(dpi=96, work_w=1920, work_h=1040):
+    """实际采用的缩放系数。
+
+    先按 DPI 算；放不进工作区就**整体等比缩小**（宁可字小一点，也不要把
+    「确定 / 取消」挤到屏幕外面去）。下限 0.8，再小就认了——那种屏幕本来就
+    没法正常用。
+    """
+    k = max(1.0, float(dpi) / 96.0)
+    while k > 0.8:
+        cw, ch, _r = _settings_layout_k(k, work_w, work_h)
+        if cw <= work_w - 16 and ch <= work_h - 16:
+            break
+        k *= 0.92
+    return k
+
+
+def settings_layout(dpi=96, work_w=1920, work_h=1040):
+    """设置对话框的布局（纯函数，按 DPI 缩放）。
+
+    返回 (客户区宽, 客户区高, {控件 id: (x, y, w, h)})。
+
+    做成纯函数的原因：125%/150% 缩放没法在本机「实测」（改系统显示设置太侵入），
+    但布局本身可以按 dpi 精确验证——所有控件必须落在客户区内、同行控件不重叠、
+    对话框必须放得进工作区。真机预览用 open_settings(dpi=144) 强制渲染。
+
+    控件纵向排布，内容决定高度（原来写死 392，缩放后文字会溢出）。
+    """
+    k = settings_scale(dpi, work_w, work_h)
+    return _settings_layout_k(k, work_w, work_h)
 
 
 _FONT_CACHE = {}
@@ -3616,6 +3818,8 @@ class SnipApp(object):
         # 复制/保存，空格和方向键也不再进入长截图，避免踩到边界问题。
         self.long_enabled = self.cfg.get("long_enabled", True)
         self.magnifier = bool(self.cfg.get("magnifier", True))
+        self.theme = resolve_theme(self.cfg)
+        self.pal = THEMES.get(self.theme, THEMES["dark"])
         self.diag_verbose = bool(self.cfg.get("diag_verbose"))
         self._diag_busy = False
 
@@ -3973,6 +4177,18 @@ class SnipApp(object):
             self.tray_watch_hwnd = None
 
     # ------------------------------------------------------------ 设置窗口
+    def _make_dlg_font(self, scale):
+        """对话框字体按实际采用的缩放系数放大：进程是 per-monitor aware，
+        Windows 不替我们缩放；放不下时 scale 会比 dpi/96 小，字体要跟着走。"""
+        h = max(11, int(round(15 * float(scale))))
+        for face in ("Microsoft YaHei UI", "Segoe UI"):
+            f = gdi32.CreateFontW(-h, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                                  DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
+                                  0, face)
+            if f:
+                return f
+        return None
+
     def _mk_ctl(self, parent, cls, text, style, x, y, w, h, cid):
         ctl = user32.CreateWindowExW(
             0, cls, text, WS_CHILD | WS_VISIBLE | style,
@@ -3981,23 +4197,31 @@ class SnipApp(object):
         )
         if ctl:
             self.dlg_ctls[cid] = ctl
-            if self.hfont:
-                user32.SendMessageW(ctl, WM_SETFONT, wintypes.WPARAM(self.hfont), 1)
+            font = getattr(self, "dlg_font", None) or self.hfont
+            if font:
+                user32.SendMessageW(ctl, WM_SETFONT, wintypes.WPARAM(font), 1)
         return ctl
 
-    def open_settings(self):
+    def open_settings(self, dpi=None):
         if self.dlg_hwnd and user32.IsWindow(self.dlg_hwnd):
             user32.SetForegroundWindow(self.dlg_hwnd)
             return
 
-        cw, ch = 480, 392
+        self._refresh_theme()
+        dpi = int(dpi) if dpi else primary_dpi()
+        wx, wy, ww0, wh0 = work_area()
+        cw, ch, rects = settings_layout(dpi, ww0, wh0)
         rect = wintypes.RECT(0, 0, cw, ch)
         style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU
-        user32.AdjustWindowRect(ctypes.byref(rect), style, False)
+        try:
+            user32.AdjustWindowRectExForDpi(ctypes.byref(rect), style, False,
+                                            0, dpi)
+        except Exception:
+            user32.AdjustWindowRect(ctypes.byref(rect), style, False)
         ww = rect.right - rect.left
         wh = rect.bottom - rect.top
-        x = max(0, (user32.GetSystemMetrics(SM_CXSCREEN) - ww) // 2)
-        y = max(0, (user32.GetSystemMetrics(SM_CYSCREEN) - wh) // 2)
+        x = wx + max(0, (ww0 - ww) // 2)
+        y = wy + max(0, (wh0 - wh) // 2)
 
         self.capturing = False
         self.pending_mods = self.hotkey_mods
@@ -4011,56 +4235,60 @@ class SnipApp(object):
         if not hwnd:
             return
         self.dlg_hwnd = hwnd
+        self.dlg_dpi = dpi
+        self.dlg_font = self._make_dlg_font(settings_scale(dpi, ww0, wh0))
 
-        pad = 24
-        self._mk_ctl(hwnd, "STATIC", T("dlg_save_dir"), SS_LEFT,
-                     pad, 20, 340, 20, IDC_LBL_DIR)
-        self._mk_ctl(hwnd, "EDIT", self.save_dir,
-                     WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
-                     pad, 44, 340, 26, IDC_PATH)
-        self._mk_ctl(hwnd, "BUTTON", T("dlg_browse"), BS_PUSHBUTTON | WS_TABSTOP,
-                     pad + 352, 44, 84, 26, IDC_BROWSE)
+        def ctl(cid, cls, text, bits):
+            x0, y0, w0, h0 = rects[cid]
+            return self._mk_ctl(hwnd, cls, text, bits, x0, y0, w0, h0, cid)
 
-        self._mk_ctl(hwnd, "STATIC", T("dlg_hotkey"), SS_LEFT,
-                     pad, 92, 340, 20, IDC_LBL_HK)
-        self._mk_ctl(hwnd, "BUTTON", hotkey_label(self.pending_mods, self.pending_vk),
-                     BS_PUSHBUTTON | WS_TABSTOP, pad, 116, 190, 30, IDC_HOTKEY)
-        self._mk_ctl(hwnd, "STATIC", T("dlg_hint"), SS_LEFT,
-                     pad, 158, 430, 20, IDC_HINT)
+        ctl(IDC_LBL_DIR, "STATIC", T("dlg_save_dir"), SS_LEFT)
+        ctl(IDC_PATH, "EDIT", self.save_dir,
+            WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP)
+        ctl(IDC_BROWSE, "BUTTON", T("dlg_browse"),
+            BS_PUSHBUTTON | WS_TABSTOP)
+        ctl(IDC_LBL_HK, "STATIC", T("dlg_hotkey"), SS_LEFT)
+        ctl(IDC_HOTKEY, "BUTTON",
+            hotkey_label(self.pending_mods, self.pending_vk),
+            BS_PUSHBUTTON | WS_TABSTOP)
+        ctl(IDC_HINT, "STATIC", T("dlg_hint"), SS_LEFT)
 
         # 长截图开关：它还是实验性功能，遇到不合适的页面可以直接关掉，
         # 关掉后工具条不再出现 ↓/↑，空格和方向键也不再进入长截图。
-        cb = self._mk_ctl(hwnd, "BUTTON", T("dlg_long"),
-                          BS_AUTOCHECKBOX | WS_TABSTOP,
-                          pad, 196, 430, 24, IDC_LONG)
+        cb = ctl(IDC_LONG, "BUTTON", T("dlg_long"),
+                 BS_AUTOCHECKBOX | WS_TABSTOP)
         if cb:
             user32.SendMessageW(
                 cb, BM_SETCHECK,
                 wintypes.WPARAM(BST_CHECKED if self.long_enabled
                                 else BST_UNCHECKED), 0)
-        self._mk_ctl(hwnd, "STATIC", T("dlg_long_hint"), SS_LEFT,
-                     pad + 18, 222, 420, 20, IDC_LONG_HINT)
+        ctl(IDC_LONG_HINT, "STATIC", T("dlg_long_hint"), SS_LEFT)
+
+        # 主题：三态复选框（勾选=深色 / 未勾=浅色 / 半选=跟随系统）
+        tcfg = str(self.cfg.get("theme", "auto")).strip().lower()
+        tstate = (BST_CHECKED if tcfg == "dark"
+                  else (BST_UNCHECKED if tcfg == "light" else BST_INDETERMINATE))
+        tb = ctl(IDC_THEME, "BUTTON", T("dlg_theme"),
+                 BS_AUTO3STATE | WS_TABSTOP)
+        if tb:
+            user32.SendMessageW(tb, BM_SETCHECK, wintypes.WPARAM(tstate), 0)
+        ctl(IDC_THEME_HINT, "STATIC", T("dlg_theme_hint"), SS_LEFT)
 
         # 诊断：详细日志是隐私相关开关，说明必须常驻在复选框下面，
         # 不能只放在 tooltip 里——用户看完复选框就得知道后果。
-        cb2 = self._mk_ctl(hwnd, "BUTTON", T("dlg_diag"),
-                           BS_AUTOCHECKBOX | WS_TABSTOP,
-                           pad, 250, 300, 22, IDC_DIAG)
+        cb2 = ctl(IDC_DIAG, "BUTTON", T("dlg_diag"),
+                  BS_AUTOCHECKBOX | WS_TABSTOP)
         if cb2:
             user32.SendMessageW(
                 cb2, BM_SETCHECK,
                 wintypes.WPARAM(BST_CHECKED if self.diag_verbose
                                 else BST_UNCHECKED), 0)
-        self._mk_ctl(hwnd, "STATIC", T("dlg_diag_hint"), SS_LEFT,
-                     pad + 18, 272, 412, 40, IDC_DIAG_HINT)
-        self._mk_ctl(hwnd, "BUTTON", T("dlg_diag_export"),
-                     BS_PUSHBUTTON | WS_TABSTOP,
-                     cw - 144, 248, 120, 26, IDC_DIAG_EXPORT)
-
-        self._mk_ctl(hwnd, "BUTTON", T("dlg_ok"), BS_DEFPUSHBUTTON | WS_TABSTOP,
-                     cw - 206, ch - 62, 88, 30, IDC_OK)
-        self._mk_ctl(hwnd, "BUTTON", T("dlg_cancel"), BS_PUSHBUTTON | WS_TABSTOP,
-                     cw - 108, ch - 62, 84, 30, IDC_CANCEL)
+        ctl(IDC_DIAG_HINT, "STATIC", T("dlg_diag_hint"), SS_LEFT)
+        ctl(IDC_DIAG_EXPORT, "BUTTON", T("dlg_diag_export"),
+            BS_PUSHBUTTON | WS_TABSTOP)
+        ctl(IDC_OK, "BUTTON", T("dlg_ok"), BS_DEFPUSHBUTTON | WS_TABSTOP)
+        ctl(IDC_CANCEL, "BUTTON", T("dlg_cancel"),
+            BS_PUSHBUTTON | WS_TABSTOP)
 
         user32.ShowWindow(hwnd, SW_SHOWNORMAL)
         user32.SetForegroundWindow(hwnd)
@@ -4148,6 +4376,12 @@ class SnipApp(object):
         self.long_enabled = self._dlg_check(IDC_LONG, self.long_enabled)
         self.cfg["long_enabled"] = self.long_enabled
 
+        # 主题：三态（勾选=深色 / 未勾=浅色 / 半选=跟随系统）
+        st = self._dlg_state(IDC_THEME, BST_INDETERMINATE)
+        self.cfg["theme"] = ("dark" if st == BST_CHECKED
+                             else ("light" if st == BST_UNCHECKED else "auto"))
+        self._refresh_theme()
+
         # 详细诊断：从关到开必须先二次确认（默认按钮是「取消」），
         # 确认过一次后不再打扰，只给 toast。
         want_verbose = self._dlg_check(IDC_DIAG, self.diag_verbose)
@@ -4176,6 +4410,14 @@ class SnipApp(object):
             return default
         r = user32.SendMessageW(ctl, BM_GETCHECK, 0, 0)
         return int(r or 0) == BST_CHECKED
+
+    def _dlg_state(self, cid, default):
+        """三态复选框的原始状态（0 未勾 / 1 勾选 / 2 半选）。"""
+        ctl = self.dlg_ctls.get(cid)
+        if not ctl:
+            return default
+        r = user32.SendMessageW(ctl, BM_GETCHECK, 0, 0)
+        return int(r or 0)
 
     def _set_diag_verbose(self, v):
         global VERBOSE
@@ -4238,8 +4480,15 @@ class SnipApp(object):
         hwnd = self.dlg_hwnd
         self.dlg_hwnd = None
         self.dlg_ctls = {}
+        f = getattr(self, "dlg_font", None)
+        self.dlg_font = None
         if hwnd and user32.IsWindow(hwnd):
             user32.DestroyWindow(hwnd)
+        if f:
+            try:
+                gdi32.DeleteObject(f)
+            except Exception:
+                pass
 
     def _dlg_on_command(self, cid):
         if cid == IDC_BROWSE:
@@ -4389,6 +4638,7 @@ class SnipApp(object):
     TOAST_FADE_OUT = 0.26
 
     def _toast_img(self, text, level=None):
+        pal = self.pal
         f = _font(15)
         pad_x, pad_y = 18, 12
         tmp = ImageDraw.Draw(Image.new("RGB", (1, 1)))
@@ -4396,9 +4646,11 @@ class SnipApp(object):
         tw, th = box[2] - box[0], box[3] - box[1]
         dot = 18 if level else 0
         w, h = tw + pad_x * 2 + dot, th + pad_y * 2
-        img = Image.new("RGB", (w, h), (28, 28, 30))
+        img = Image.new("RGB", (w, h), pal["chrome_bg"])
         d = ImageDraw.Draw(img)
-        d.rounded_rectangle([0, 0, w - 1, h - 1], radius=10, fill=(28, 28, 30))
+        d.rounded_rectangle([0, 0, w - 1, h - 1], radius=10,
+                            fill=pal["chrome_bg"],
+                            outline=pal["chrome_outline"], width=1)
         if level:
             # 绿=完整 / 黄=有缺口 / 红=失败，一眼看出这张图能不能用
             color = {"ok": (52, 211, 153), "warn": (251, 191, 36),
@@ -4406,7 +4658,7 @@ class SnipApp(object):
             cy = h // 2
             d.ellipse([pad_x - 2, cy - 4, pad_x + 6, cy + 4], fill=color)
         d.text((pad_x + dot, pad_y - box[1]), text, font=f,
-               fill=(240, 240, 242))
+               fill=pal["chrome_text"])
         return img
 
     def _toast_work_area(self):
@@ -4543,12 +4795,18 @@ class SnipApp(object):
         if clear_queue:
             self._toast_q = []
 
+    def _refresh_theme(self):
+        """重新解析主题：系统主题可能刚被用户改过，设置里也可能刚改过。"""
+        self.theme = resolve_theme(self.cfg)
+        self.pal = THEMES.get(self.theme, THEMES["dark"])
+
     # ------------------------------------------------------------ 截图流程
     def start_capture(self):
         if self.hwnd:
             return
         try:
             self._update_metrics()
+            self._refresh_theme()
             # 先把提示条收掉，避免被拍进图里（排队的也一起清掉）
             self._hide_toast(clear_queue=True)
             time.sleep(0.06)
@@ -4557,7 +4815,7 @@ class SnipApp(object):
             if self.full.size != (self.vw, self.vh):
                 log("size mismatch grab=%s virtual=%s" % (self.full.size, (self.vw, self.vh)))
             black = Image.new("RGB", self.full.size, (0, 0, 0))
-            self.dark = Image.blend(self.full, black, 0.45)
+            self.dark = Image.blend(self.full, black, self.pal["dim"])
 
             self.start_pt = None
             self.cur_pt = None
@@ -4666,19 +4924,21 @@ class SnipApp(object):
 
     def _hint_img(self, text, accent=False):
         def build():
+            pal = self.pal
             f = _font(14)
             probe = ImageDraw.Draw(Image.new("RGB", (4, 4)))
             tb = probe.textbbox((0, 0), text, font=f)
             tw, th = tb[2] - tb[0], tb[3] - tb[1]
             pad_x, pad_y = 16, 11
             bw, bh = tw + pad_x * 2, th + pad_y * 2
-            el = Image.new("RGB", (bw + 1, bh + 1), (28, 28, 30))
+            bg = pal["btn_accent"] if accent else pal["chrome_bg"]
+            el = Image.new("RGB", (bw + 1, bh + 1), bg)
             dd = ImageDraw.Draw(el)
-            dd.rounded_rectangle([0, 0, bw, bh], radius=9,
-                                 fill=(176, 42, 44) if accent else (28, 28, 30))
-            dd.text((pad_x, pad_y - tb[1]), text, font=f, fill=(245, 245, 248))
+            dd.rounded_rectangle([0, 0, bw, bh], radius=9, fill=bg)
+            dd.text((pad_x, pad_y - tb[1]), text, font=f,
+                    fill=(255, 255, 255) if accent else pal["chrome_text"])
             return el
-        return self._cached(("hint", text, accent), build)
+        return self._cached(("hint", text, accent, self.theme), build)
 
     # ------------------------------------------------------------ 选区工具条
     def _toolbar_layout(self):
@@ -4728,28 +4988,32 @@ class SnipApp(object):
         tw, th = box[2], box[3]
 
         def build():
-            el = Image.new("RGB", (tw, th), (28, 28, 30))
+            pal = self.pal
+            el = Image.new("RGB", (tw, th), pal["chrome_bg"])
             dd = ImageDraw.Draw(el)
             dd.rounded_rectangle([0, 0, tw - 1, th - 1], radius=10,
-                                 fill=(28, 28, 30),
-                                 outline=(96, 96, 102), width=1)
+                                 fill=pal["chrome_bg"],
+                                 outline=pal["chrome_outline"], width=1)
             f = _font(13)
             for key, label, (bx, by, bw, bh) in rects:
                 hot = (key == hover)
                 if key in ("long_down", "long_up"):
-                    fill = (200, 54, 56) if hot else (168, 42, 44)
+                    fill = (pal["btn_accent_hover"] if hot
+                            else pal["btn_accent"])
+                    fg = (255, 255, 255)
                 else:
-                    fill = (86, 86, 92) if hot else (56, 56, 60)
+                    fill = pal["btn_hover"] if hot else pal["btn_bg"]
+                    fg = pal["chrome_text"]
                 lx, ly = bx - box[0], by - box[1]
                 dd.rounded_rectangle([lx, ly, lx + bw - 1, ly + bh - 1],
                                      radius=7, fill=fill)
                 tb = dd.textbbox((0, 0), label, font=f)
                 dd.text((lx + (bw - (tb[2] - tb[0])) // 2,
                          ly + (bh - (tb[3] - tb[1])) // 2 - tb[1]),
-                        label, font=f, fill=(245, 245, 248))
+                        label, font=f, fill=fg)
             return el
         labels = tuple((k, l) for k, l, _ in rects)
-        return self._cached(("tb", labels, hover, tw, th), build)
+        return self._cached(("tb", labels, hover, tw, th, self.theme), build)
 
     # ------------------------------------------------------------ 分层叠加层
     OV_M = 9            # 装饰窗相对选区的外扩（给手柄留位置）
@@ -5123,7 +5387,8 @@ class SnipApp(object):
         zoom = src.resize((SW * Z, SH * Z), Image.NEAREST)
         bw, foot = 2, self.MAG_FOOT
         W, H = SW * Z + bw * 2, SH * Z + bw * 2 + foot
-        img = Image.new("RGB", (W, H), (28, 28, 30))
+        pal = self.pal
+        img = Image.new("RGB", (W, H), pal["chrome_bg"])
         img.paste(zoom, (bw, bw))
         d = ImageDraw.Draw(img)
         # 像素网格：一格一个源像素，方便数边
@@ -5147,7 +5412,7 @@ class SnipApp(object):
         tb = d.textbbox((0, 0), text, font=f)
         tx = max(4, (W - (tb[2] - tb[0])) // 2)
         ty = bw + SH * Z + (foot - (tb[3] - tb[1])) // 2 - tb[1]
-        d.text((tx, ty), text, font=f, fill=(240, 240, 242))
+        d.text((tx, ty), text, font=f, fill=pal["chrome_text"])
         return img
 
     def _mag_place(self, px, py, w, h):
@@ -5634,6 +5899,7 @@ class SnipApp(object):
         bw, pad_top = 3, 38
         W = w + bw * 2
         H = h + pad_top + bw * 2
+        pal = self.pal
         img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         bar_h = pad_top - 6
@@ -5644,7 +5910,7 @@ class SnipApp(object):
             cy = bw * 2            # 上面同样要让出 bw 行给上边框
             bar = [0, H - bar_h - 1, W - 1, H - 1]
         by = bar[1]
-        d.rounded_rectangle(bar, radius=9, fill=(28, 28, 30, 240))
+        d.rounded_rectangle(bar, radius=9, fill=pal["bar_bg"] + (240,))
         # 取消按钮：贴状态条右端
         btn_w, btn_h = 58, bar_h - 12
         bx1 = W - 8
@@ -5652,22 +5918,23 @@ class SnipApp(object):
         by0 = by + 5
         btn = (bx0, by0, btn_w, btn_h)
         d.rounded_rectangle([bx0, by0, bx1 - 1, by0 + btn_h - 1], radius=6,
-                            fill=(200, 54, 56) if hover else (120, 40, 42))
+                            fill=(pal["cancel_hover"] if hover
+                                  else pal["cancel_bg"]))
         label = T("long_cancel_btn")
         fb = _font(12)
         tb = d.textbbox((0, 0), label, font=fb)
         d.text((bx0 + (btn_w - (tb[2] - tb[0])) // 2,
                 by0 + (btn_h - (tb[3] - tb[1])) // 2 - tb[1]),
-               label, font=fb, fill=(250, 250, 252))
+               label, font=fb, fill=(255, 255, 255))
         # 状态文字：给按钮让出位置，窄框自动缩字号
         f = _font_fit(d, text, W - 20 - btn_w - 10)
         tb = d.textbbox((0, 0), text, font=f)
         d.text((10, by + (bar_h - (tb[3] - tb[1])) // 2 - tb[1] - 3), text,
-               font=f, fill=(240, 240, 242))
+               font=f, fill=pal["bar_text"])
         # 进度条：贴在状态条最底下 3 行，文字和按钮都不占这一条
         py0, py1 = by + bar_h - 6, by + bar_h - 3
         px0, px1 = 8, W - 9
-        d.rectangle([px0, py0, px1, py1], fill=(62, 62, 68))
+        d.rectangle([px0, py0, px1, py1], fill=pal["bar_track"])
         if progress is not None:
             pw = int((px1 - px0) * max(0.0, min(1.0, float(progress))))
             if pw > 0:
