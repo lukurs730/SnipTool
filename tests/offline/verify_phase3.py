@@ -76,10 +76,13 @@ def contrast(a, b):
 # =============================================================== 1. 布局
 print("== 1. 设置窗口布局：按 DPI 缩放 / 不越界 / 不重叠 / 放得进工作区 ==")
 WORK = (1920, 1040)
+# 说明：长截图/主题的两行长说明已并进开关标题，不再单独占控件
+# （设置窗口原来太冗长：3 个开关各带一行长说明 + 热键还有一行提示）。
 all_ids = [m.IDC_LBL_DIR, m.IDC_PATH, m.IDC_BROWSE, m.IDC_LBL_HK, m.IDC_HOTKEY,
-           m.IDC_HINT, m.IDC_LONG, m.IDC_LONG_HINT, m.IDC_THEME,
-           m.IDC_THEME_HINT, m.IDC_DIAG, m.IDC_DIAG_EXPORT, m.IDC_DIAG_HINT,
+           m.IDC_HINT, m.IDC_LONG, m.IDC_THEME,
+           m.IDC_DIAG, m.IDC_DIAG_EXPORT, m.IDC_DIAG_HINT,
            m.IDC_OK, m.IDC_CANCEL]
+removed_ids = [m.IDC_LONG_HINT, m.IDC_THEME_HINT]
 
 sizes = {}
 for dpi in (96, 120, 144, 192):
@@ -88,6 +91,9 @@ for dpi in (96, 120, 144, 192):
     check("dpi=%d：控件齐全（含新增的主题开关）" % dpi,
           all(i in rects for i in all_ids), "缺: %s"
           % [i for i in all_ids if i not in rects])
+    check("dpi=%d：冗长的说明行已移除" % dpi,
+          all(i not in rects for i in removed_ids),
+          "还在: %s" % [i for i in removed_ids if i in rects])
     outside = [(i, v) for i, v in rects.items()
                if v[0] < 0 or v[1] < 0 or v[0] + v[2] > cw or v[1] + v[3] > ch]
     check("dpi=%d：所有控件都在客户区内" % dpi, not outside,

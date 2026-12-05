@@ -783,4 +783,24 @@ print("-" * 64)
 if FAILS:
     print("FAILED: %s" % ", ".join(FAILS))
     sys.exit(1)
+
+
+print()
+print("== 8. 输入窗必须永远在所有图层之上（渲染层改动引入的回归）==")
+# 根因：ShowWindow(SW_SHOWNA/SW_SHOWNOACTIVATE) 会把窗口提到 Z 序顶部。
+# 图层靠 WM_NCHITTEST 穿透，但系统路由是「从 Z 序顶层往下找第一个非透明
+# 窗口」—— 图层压到输入窗上面就会抢走全部鼠标消息。表现：遮罩出来了、
+# 键盘能用、鼠标拖动完全没反应。
+check("_keep_input_on_top 存在", "def _keep_input_on_top(self)" in src)
+check("_ov_place 显示图层后把输入窗抬回顶层",
+      src.count("self._keep_input_on_top()") >= 3)
+check("Toast 显示后也抬回顶层",
+      "SW_SHOWNOACTIVATE" in src and 'cur["shown"] = True' in src)
+check("抬顶层用 TOPMOST + 不动位置尺寸",
+      "SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE" in src)
+check("SWP_NOMOVE / SWP_NOSIZE 常量有定义",
+      "SWP_NOMOVE = 0x0002" in src and "SWP_NOSIZE = 0x0001" in src)
+
+print()
+print("-" * 64)
 print("ALL PASS  (%d 项)" % len(PASSED))

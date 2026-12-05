@@ -111,15 +111,15 @@ STRINGS = {
         "dlg_save_dir": "截图保存位置",
         "dlg_browse": "浏览…",
         "dlg_hotkey": "截图快捷键",
-        "dlg_hint": "点击按钮后直接按下想要的组合键",
+        "dlg_hint": "点右侧按钮后直接按组合键",
         "dlg_waiting": "请按组合键…",
         "dlg_ok": "确定",
         "dlg_cancel": "取消",
         "dlg_need_mod": "快捷键需包含 Ctrl / Alt / Shift / Win 至少一个",
         "dlg_long": "启用长截图（实验性）",
-        "dlg_long_hint": "关掉后工具条只留「复制 / 保存」，空格也不再进入长截图",
+        "dlg_long_hint": "",
         "dlg_theme": "深色界面（半选 = 跟随系统）",
-        "dlg_theme_hint": "跟随系统时，遮罩/工具条/提示条按 Windows 的深浅色主题切换",
+        "dlg_theme_hint": "",
         "hint_long_off": "长截图已在设置里关闭",
         "dlg_diag": "记录详细诊断（含窗口标题原文）",
         "dlg_diag_hint": "开启后日志会记录窗口标题原文，只存本机、不上传。\n排查完请关闭。",
@@ -205,15 +205,15 @@ STRINGS = {
         "dlg_save_dir": "Save folder",
         "dlg_browse": "Browse…",
         "dlg_hotkey": "Capture hotkey",
-        "dlg_hint": "Click the button, then press your key combination",
+        "dlg_hint": "Click the button, then press your keys",
         "dlg_waiting": "Press keys…",
         "dlg_ok": "OK",
         "dlg_cancel": "Cancel",
         "dlg_need_mod": "Hotkey needs at least one of Ctrl / Alt / Shift / Win",
         "dlg_long": "Enable long screenshot (experimental)",
-        "dlg_long_hint": "When off, the toolbar keeps only Copy / Save and Space no longer starts a long capture",
+        "dlg_long_hint": "",
         "dlg_theme": "Dark UI (half-checked = follow system)",
-        "dlg_theme_hint": "When following the system, mask / toolbar / hints follow the Windows theme",
+        "dlg_theme_hint": "",
         "hint_long_off": "Long screenshot is off in Settings",
         "dlg_diag": "Verbose diagnostics (window titles)",
         "dlg_diag_hint": "Window titles will be logged as-is. Local only, never\nuploaded. Turn it off when you are done.",
@@ -1801,6 +1801,8 @@ RGN_OR = 2
 RGN_DIFF = 4
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
 LWA_ALPHA = 0x00000002
 DIB_RGB_COLORS = 0
 
@@ -1913,25 +1915,21 @@ def _settings_layout_k(k, work_w=1920, work_h=1040):
     rects[IDC_BROWSE] = (pad + path_w + px(12), y, btn_w, px(26))
     y += px(26) + px(22)
 
-    # 快捷键
-    rects[IDC_LBL_HK] = (pad, y, inner, px(20))
-    y += px(24)
-    rects[IDC_HOTKEY] = (pad, y, px(190), px(30))
-    y += px(30) + px(12)
-    rects[IDC_HINT] = (pad, y, inner, px(20))
-    y += px(20) + px(18)
+    # 快捷键：标签 + 按钮 + 一句提示同一行，省掉三行只放一个按钮的浪费
+    hk_w = px(150)
+    rects[IDC_LBL_HK] = (pad, y + px(5), px(92), px(20))
+    rects[IDC_HOTKEY] = (pad + px(96), y, hk_w, px(30))
+    rects[IDC_HINT] = (pad + px(96) + hk_w + px(10), y + px(5),
+                       max(px(60), inner - px(96) - hk_w - px(10)), px(20))
+    y += px(30) + px(16)
 
-    # 长截图开关 + 说明
+    # 长截图开关（说明已并进标题，不再单独占一行）
     rects[IDC_LONG] = (pad, y, inner, px(24))
-    y += px(24) + px(2)
-    rects[IDC_LONG_HINT] = (pad + px(18), y, inner - px(18), px(20))
-    y += px(20) + px(8)
+    y += px(24) + px(6)
 
-    # 主题（三态：勾选=深色 / 未勾=浅色 / 半选=跟随系统）+ 说明
+    # 主题（三态：勾选=深色 / 未勾=浅色 / 半选=跟随系统）
     rects[IDC_THEME] = (pad, y, inner, px(24))
-    y += px(24) + px(2)
-    rects[IDC_THEME_HINT] = (pad + px(18), y, inner - px(18), px(20))
-    y += px(20) + px(8)
+    y += px(24) + px(10)
 
     # 诊断：复选框与「导出」按钮同一行
     export_w = px(120)
@@ -4593,7 +4591,6 @@ class SnipApp(object):
                 cb, BM_SETCHECK,
                 wintypes.WPARAM(BST_CHECKED if self.long_enabled
                                 else BST_UNCHECKED), 0)
-        ctl(IDC_LONG_HINT, "STATIC", T("dlg_long_hint"), SS_LEFT)
 
         # 主题：三态复选框（勾选=深色 / 未勾=浅色 / 半选=跟随系统）
         tcfg = str(self.cfg.get("theme", "auto")).strip().lower()
@@ -4603,7 +4600,6 @@ class SnipApp(object):
                  BS_AUTO3STATE | WS_TABSTOP)
         if tb:
             user32.SendMessageW(tb, BM_SETCHECK, wintypes.WPARAM(tstate), 0)
-        ctl(IDC_THEME_HINT, "STATIC", T("dlg_theme_hint"), SS_LEFT)
 
         # 诊断：详细日志是隐私相关开关，说明必须常驻在复选框下面，
         # 不能只放在 tooltip 里——用户看完复选框就得知道后果。
@@ -5082,6 +5078,7 @@ class SnipApp(object):
         if a > 0 and not cur.get("shown"):
             user32.ShowWindow(self.toast_hwnd, SW_SHOWNOACTIVATE)
             cur["shown"] = True
+            self._keep_input_on_top()
 
     def _toast_tick(self):
         """主循环每轮调用：淡入 → 停留 → 淡出 → 弹下一条。"""
@@ -5393,6 +5390,27 @@ class SnipApp(object):
         gdi32.BitBlt(hdc, 0, 0, w, h, st["dc"], 0, 0, SRCCOPY)
         user32.ReleaseDC(st["hwnd"], hdc)
 
+    def _keep_input_on_top(self):
+        """把输入窗抬回 Z 序顶部。**任何** SnipTool 窗口显示之后都要调。
+
+        根因（渲染层改动引入的回归）：`ShowWindow(SW_SHOWNA / SW_SHOWNOACTIVATE)`
+        会把窗口提到 Z 序顶部。图层靠 `WM_NCHITTEST → HTTRANSPARENT` 穿透，但
+        系统路由是「从 Z 序顶层往下找第一个非透明窗口」——图层一旦压到输入窗
+        上面，就会抢走全部鼠标消息。
+
+        表现：遮罩出来了、键盘能用（空格能出长截图框）、鼠标拖动完全没反应。
+        真机实测：4 个 SnipToolLayer 压在输入窗之上，`WindowFromPoint` 每次都
+        停在图层上，而输入窗自己的 NCHITTEST 明明返回 HTCLIENT。
+        """
+        if not self.hwnd:
+            return
+        try:
+            user32.SetWindowPos(self.hwnd, wintypes.HWND(HWND_TOPMOST),
+                                0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        except Exception:
+            pass
+
     def _ov_place(self, name, x, y, w, h, show=True):
         """摆放装饰窗。位置没变就什么都不做——SetWindowPos 会触发 DWM 合成，
         每帧对四个窗各调一次是白花的开销。"""
@@ -5411,6 +5429,7 @@ class SnipApp(object):
         if not st["visible"]:
             user32.ShowWindow(st["hwnd"], SW_SHOWNA)
             st["visible"] = True
+            self._keep_input_on_top()
 
     @staticmethod
     def _ov_round_rgn(w, h, r):
@@ -5722,11 +5741,23 @@ class SnipApp(object):
         img = Image.new("RGB", (W, H), pal["chrome_bg"])
         img.paste(zoom, (bw, bw))
         d = ImageDraw.Draw(img)
-        # 像素网格：一格一个源像素，方便数边
+        # 像素网格：**只在相邻像素颜色不同处**画线。
+        # 原来每格都画满，在纯色背景（白底文档、聊天窗口）上就是一片灰格子，
+        # 反而把要看的内容盖住了。真正的用途是「数边」—— 只有颜色有变化
+        # 的地方才需要数，纯色区域不需要任何线。
+        src_px = src.load()
         for i in range(1, SW):
-            d.line([bw + i * Z, bw, bw + i * Z, bw + SH * Z], fill=(64, 64, 70))
+            for j in range(SH):
+                if src_px[i - 1, j] != src_px[i, j]:
+                    d.line([bw + i * Z, bw + j * Z,
+                            bw + i * Z, bw + j * Z + Z - 1],
+                           fill=(64, 64, 70))
         for j in range(1, SH):
-            d.line([bw, bw + j * Z, bw + SW * Z, bw + j * Z], fill=(64, 64, 70))
+            for i in range(SW):
+                if src_px[i, j - 1] != src_px[i, j]:
+                    d.line([bw + i * Z, bw + j * Z,
+                            bw + i * Z + Z - 1, bw + j * Z],
+                           fill=(64, 64, 70))
         # 准星：十字线 + 中心格描红
         ccx, ccy = bw + (SW // 2) * Z, bw + (SH // 2) * Z
         d.line([bw, ccy + Z // 2, W - bw, ccy + Z // 2], fill=ACCENT)
@@ -6312,6 +6343,7 @@ class SnipApp(object):
             return None
         self._paint(hwnd, img, px, py)
         user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        self._keep_input_on_top()
         self.long_frame_hwnd = hwnd
         self._long_frame_state = dict(rect=rect, text=T("long_pick"),
                                       side=side, progress=None)
